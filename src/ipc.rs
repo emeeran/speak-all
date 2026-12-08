@@ -1,0 +1,64 @@
+//! Unix-socket IPC between the CLI (and later the reader/extension host) and the daemon
+//! (PRD §9.4). One JSON request line → one JSON response line. Socket mode 0600.
+
+use crate::text::Profile;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Say { text: String, profile: Option<Profile>, lang: Option<String> },
+    ReadSelection,
+    ReadCursor,
+    Open { target: String, from_start: bool },
+    Pause,
+    Resume,
+    Toggle,
+    Stop,
+    Faster,
+    Slower,
+    SetRate { rate: f32 },
+    /// Move by sentences (negative = back).
+    Seek { sentences: i64 },
+    /// Move by paragraphs (negative = back).
+    SeekParagraph { paragraphs: i64 },
+    Status,
+    Voices { lang: Option<String> },
+    /// "on" | "off" | "toggle"
+    LocalOnly { mode: String },
+    Reload,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+impl Response {
+    pub fn ok(msg: impl Into<String>) -> Self {
+        Self { ok: true, message: msg.into(), data: serde_json::Value::Null }
+    }
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self { ok: false, message: msg.into(), data: serde_json::Value::Null }
+    }
+    pub fn with(mut self, data: serde_json::Value) -> Self {
+        self.data = data;
+        self
+    }
+}
+
+pub fn socket_path() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(d) => PathBuf::from(d).join("speak-all.sock"),
+        None => std::env::temp_dir().join(format!("speak-all-{}.sock", whoami())),
+    }
+}
+
+fn whoami() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "user".into())
+}

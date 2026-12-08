@@ -1,0 +1,17 @@
+[Unit]
+Description=Speak All text-to-speech daemon
+Documentation=file://%h/.local/share/speak-all/README.md
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/speak-all daemon
+Restart=on-failure
+RestartSec=2
+# The daemon needs the session's Wayland/X11, D-Bus (AT-SPI) and PipeWire environment.
+Environment=RUST_LOG=info
+MemoryHigh=300M
+
+[Install]
+WantedBy=graphical-session.target

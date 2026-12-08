@@ -1,0 +1,311 @@
+//! Speak All: read any text on your desktop aloud (see PRD.md).
+
+mod audio;
+mod cache;
+mod capture;
+mod config;
+mod daemon;
+mod docs;
+mod engines;
+mod ipc;
+mod setup;
+mod text;
+
+use clap::{Parser, Subcommand};
+use ipc::{socket_path, Request, Response};
+use std::io::Read;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Parser)]
+#[command(name = "speak-all", version, about = "Read any text on your desktop aloud in a natural voice")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the background daemon (started automatically by other commands)
+    Daemon,
+    /// Speak text given as arguments, or from stdin with "-"
+    Say {
+        text: Vec<String>,
+        /// plain | terminal | code | document
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Read the selected text in the focused window (press again to pause/resume)
+    ReadSelection,
+    /// Read from the text cursor to the end
+    ReadCursor,
+    /// Open and read a file (pdf, epub, mobi, azw3, md, txt, html) or a web page URL
+    Open {
+        target: String,
+        /// Ignore the saved position and start from the beginning
+        #[arg(long)]
+        from_start: bool,
+    },
+    Pause,
+    Resume,
+    /// Pause or resume
+    Toggle,
+    Stop,
+    Faster,
+    Slower,
+    /// Set playback speed (0.5–3.0)
+    Rate { rate: f32 },
+    /// Skip forward N sentences (default 1)
+    Next {
+        #[arg(default_value_t = 1)]
+        n: i64,
+        /// Skip by paragraphs instead of sentences
+        #[arg(short, long)]
+        paragraph: bool,
+    },
+    /// Go back N sentences (default 1)
+    Prev {
+        #[arg(default_value_t = 1)]
+        n: i64,
+        #[arg(short, long)]
+        paragraph: bool,
+    },
+    /// Show what is being read
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List Microsoft Edge online voices
+    Voices {
+        /// Filter by locale prefix, e.g. "en" or "ta-IN"
+        lang: Option<String>,
+    },
+    /// Keep all text on this computer (no online voices): on | off | toggle
+    LocalOnly {
+        #[arg(default_value = "toggle")]
+        mode: String,
+    },
+    /// Reload the configuration file
+    Reload,
+    /// Stop the daemon
+    Shutdown,
+    /// First-run setup: online-voice consent, local voice, shortcuts
+    Setup,
+    /// Register global keyboard shortcuts (GNOME) or print snippets for other desktops
+    SetupHotkeys {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Check dependencies and engines
+    Doctor {
+        /// Also test the online voices (sends a short test sentence)
+        #[arg(long)]
+        online: bool,
+    },
+    /// Debug: show what the capture chain sees right now
+    CaptureProbe {
+        #[arg(long)]
+        cursor: bool,
+    },
+    /// Print the effective configuration (TOML)
+    Config,
+    /// Delete cached audio of online voices
+    ClearCache,
+}
+
+async fn send(req: &Request) -> anyhow::Result<Response> {
+    let path = socket_path();
+    let stream = match tokio::net::UnixStream::connect(&path).await {
+        Ok(s) => s,
+        Err(_) => {
+            start_daemon()?;
+            let mut last = None;
+            let mut stream = None;
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(s) => {
+                        stream = Some(s);
+                        break;
+                    }
+                    Err(e) => last = Some(e),
+                }
+            }
+            stream.ok_or_else(|| anyhow::anyhow!("could not start the daemon: {last:?}"))?
+        }
+    };
+    let (r, mut w) = stream.into_split();
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    let mut lines = BufReader::new(r).lines();
+    let resp = lines.next_line().await?.ok_or_else(|| anyhow::anyhow!("daemon closed the connection"))?;
+    Ok(serde_json::from_str(&resp)?)
+}
+
+fn start_daemon() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let log = config::cache_dir().join("daemon.log");
+    std::fs::create_dir_all(config::cache_dir())?;
+    let logf = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+    std::process::Command::new(exe)
+        .arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(logf.try_clone()?)
+        .stderr(logf)
+        .spawn()?;
+    Ok(())
+}
+
+fn print(resp: &Response) -> i32 {
+    if resp.ok {
+        println!("{}", resp.message);
+        0
+    } else {
+        eprintln!("{}", resp.message);
+        1
+    }
+}
+
+fn print_status(resp: &Response) {
+    let d = &resp.data;
+    let state = d["state"].as_str().unwrap_or("idle");
+    let info = &d["info"];
+    if state == "idle" {
+        println!("Idle · speed {:.2}× · {}", info["rate"].as_f64().unwrap_or(1.0), path_label(info));
+        return;
+    }
+    let engine = d["engine"].as_str().unwrap_or("-");
+    let icon = if matches!(engine, "edge" | "gtts") { "☁" } else { "⌂" };
+    println!("{} {} · {}% · {} {} ({}) · speed {:.2}×", if state == "paused" { "⏸" } else { "▶" }, d["title"].as_str().unwrap_or(""), d["percent"], icon, engine, d["voice"].as_str().unwrap_or(""), info["rate"].as_f64().unwrap_or(1.0));
+    println!("  sentence {}/{}: {}", d["sentence_index"].as_u64().unwrap_or(0) + 1, d["sentence_count"], d["sentence"].as_str().unwrap_or(""));
+    if let Some(r) = d["offline_reason"].as_str() {
+        println!("  offline voice: {r}");
+    }
+    if let Some(e) = d["error"].as_str() {
+        println!("  error: {e}");
+    }
+}
+
+fn path_label(info: &serde_json::Value) -> String {
+    if info["local_only"] == true || info["profile"] == "private" || info["profile"] == "local-only" {
+        "⌂ local only".into()
+    } else if info["consent_third_party"] != true {
+        "⌂ local (online voices not enabled: run `speak-all setup`)".into()
+    } else {
+        "☁ online voices (Edge) with ⌂ local fallback".into()
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::Daemon) {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
+    }
+    let code = match run(cli).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run(cli: Cli) -> anyhow::Result<i32> {
+    let req = match cli.cmd {
+        Cmd::Daemon => {
+            daemon::run().await?;
+            return Ok(0);
+        }
+        Cmd::Setup => return setup::interactive().await,
+        Cmd::SetupHotkeys { apply } => return setup::hotkeys(apply),
+        Cmd::Doctor { online } => return setup::doctor(online).await,
+        Cmd::ClearCache => {
+            let c = config::Config::load()?;
+            cache::AudioCache::new(c.cache.max_mb).clear()?;
+            println!("Audio cache cleared");
+            return Ok(0);
+        }
+        Cmd::Config => {
+            print!("{}", toml::to_string_pretty(&config::Config::load()?)?);
+            return Ok(0);
+        }
+        Cmd::CaptureProbe { cursor } => {
+            let cfg = config::Config::load()?;
+            let c = if cursor { capture::from_cursor(&cfg).await } else { capture::selection(&cfg).await };
+            match c {
+                Some(c) => {
+                    let profile = c.profile();
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"capture": c, "profile": profile, "cleaned": text::clean::clean(&c.text, profile, &cfg.clean_options())}))?);
+                    return Ok(0);
+                }
+                None => {
+                    eprintln!("nothing captured");
+                    return Ok(1);
+                }
+            }
+        }
+        Cmd::Say { text, profile } => {
+            let mut t = text.join(" ");
+            if t == "-" || t.is_empty() {
+                t.clear();
+                std::io::stdin().read_to_string(&mut t)?;
+            }
+            let profile = match profile {
+                Some(p) => Some(p.parse::<text::Profile>().map_err(anyhow::Error::msg)?),
+                None => None,
+            };
+            Request::Say { text: t, profile, lang: None }
+        }
+        Cmd::ReadSelection => Request::ReadSelection,
+        Cmd::ReadCursor => Request::ReadCursor,
+        Cmd::Open { target, from_start } => {
+            let target = if target.contains("://") {
+                target
+            } else {
+                std::fs::canonicalize(&target).map_err(|e| anyhow::anyhow!("{target}: {e}"))?.to_string_lossy().into_owned()
+            };
+            Request::Open { target, from_start }
+        }
+        Cmd::Pause => Request::Pause,
+        Cmd::Resume => Request::Resume,
+        Cmd::Toggle => Request::Toggle,
+        Cmd::Stop => Request::Stop,
+        Cmd::Faster => Request::Faster,
+        Cmd::Slower => Request::Slower,
+        Cmd::Rate { rate } => Request::SetRate { rate },
+        Cmd::Next { n, paragraph } => if paragraph { Request::SeekParagraph { paragraphs: n } } else { Request::Seek { sentences: n } },
+        Cmd::Prev { n, paragraph } => if paragraph { Request::SeekParagraph { paragraphs: -n } } else { Request::Seek { sentences: -n } },
+        Cmd::Status { json } => {
+            let r = send(&Request::Status).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r.data)?);
+            } else {
+                print_status(&r);
+            }
+            return Ok(0);
+        }
+        Cmd::Voices { lang } => {
+            let r = send(&Request::Voices { lang }).await?;
+            if let Some(v) = r.data.as_array() {
+                for x in v {
+                    println!("{:<45} {:<8} {}", x["ShortName"].as_str().unwrap_or(""), x["Gender"].as_str().unwrap_or(""), x["Locale"].as_str().unwrap_or(""));
+                }
+            }
+            return Ok(print(&r));
+        }
+        Cmd::LocalOnly { mode } => Request::LocalOnly { mode },
+        Cmd::Reload => Request::Reload,
+        Cmd::Shutdown => {
+            if tokio::net::UnixStream::connect(socket_path()).await.is_err() {
+                println!("Daemon not running");
+                return Ok(0);
+            }
+            Request::Shutdown
+        }
+    };
+    let r = send(&req).await?;
+    Ok(print(&r))
+}
