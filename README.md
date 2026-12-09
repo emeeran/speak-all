@@ -26,8 +26,8 @@ is reported instead.
 ### Desktop app (.deb)
 
 ```sh
-scripts/build-deb.sh                                   # → dist/speak-all_0.2.0_amd64.deb
-sudo apt install ./dist/speak-all_0.2.0_amd64.deb
+scripts/build-deb.sh                                   # → dist/speak-all_0.3.0_amd64.deb
+sudo apt install ./dist/speak-all_0.3.0_amd64.deb
 ```
 
 The package installs the **Speak All** window (`speak-all-gui`, in the app menu and in
@@ -68,7 +68,20 @@ installer uses `uv` if present, otherwise `python3-venv`.
 The same choices are in the top-bar icon's menu while the app is open (needs the AppIndicator
 extension, on by default in Ubuntu), and on the app's dock icon (right-click). In Files, documents get
 **Read aloud with Speak All** on right-click (top level with `python3-nautilus`, otherwise under
-Scripts). Linux has no way to add items to other apps' own right-click menus.
+Scripts). Linux has no way to add items to other apps' own right-click menus, so there are two more:
+
+- **Chrome** (and Chromium, Brave, Edge, Vivaldi): the Speak All extension adds *Speak selection*,
+  *Speak from here*, *Speak whole page*, *Pause / resume*, *Stop* and *Speak menu…* to every page's
+  right-click menu. Add it once: app → Shortcuts → **Add to Chrome**, then in Chrome turn on
+  Developer mode, click **Load unpacked** and pick `/usr/share/speak-all/chrome-extension`. The
+  daemon registers the native messaging host by itself. Private windows are read with the offline voice.
+- **A mouse button**: `sudo apt install input-remapper`, then `speak-all mouse-button` (or app →
+  Shortcuts → **Choose button**) and press the button to use. It opens the Speak menu.
+  `speak-all mouse-button off` removes it.
+
+The app can start at login, optionally minimized to the top-bar icon (General → Startup).
+`speak-all online-only on` uses online voices only, with no offline fallback (text the privacy
+rules keep local, such as secrets, still uses the offline voice); it and `local-only` turn each other off.
 
 Change any of them on the app's Shortcuts page or with
 `speak-all hotkeys set read-cursor Ctrl+Alt+R`; `speak-all hotkeys` lists them with the previous

@@ -164,7 +164,9 @@ impl Router {
                             self.record(EngineId::Edge, Err(&e), cfg.edge.breaker_minutes);
                             errors.push(format!("edge: {e}"));
                             // Remote health degraded: load the local model now (PRD §8.13).
-                            self.prewarm_local(&cfg).await;
+                            if !cfg.routing.online_only {
+                                self.prewarm_local(&cfg).await;
+                            }
                         }
                     }
                 }
@@ -192,6 +194,10 @@ impl Router {
                             errors.push(format!("gtts: {e}"));
                         }
                     }
+                }
+                // Online only: no offline fallback, except for text that must stay local.
+                "local" if cfg.routing.online_only && !req.local_only => {
+                    errors.push("offline voice skipped (online voices only)".into());
                 }
                 "local" => {
                     // Preferred offline provider first, then the others that are installed.

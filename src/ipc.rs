@@ -37,6 +37,8 @@ pub enum Request {
     Voices { lang: Option<String> },
     /// "on" | "off" | "toggle"
     LocalOnly { mode: String },
+    /// Online voices only, no offline fallback: "on" | "off" | "toggle"
+    OnlineOnly { mode: String },
     Reload,
     /// Current configuration as JSON.
     GetConfig,

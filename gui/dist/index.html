@@ -224,6 +224,10 @@
                 <div class="ctl"><button class="toggle" role="switch" id="localonly" aria-checked="false" aria-label="Local only"></button></div>
               </div>
               <div class="row">
+                <div class="lbl">Online voices only<small>never fall back to the offline voice · secrets still stay offline</small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="onlineonly" aria-checked="false" aria-label="Online voices only"></button></div>
+              </div>
+              <div class="row">
                 <div class="lbl">Terminal text online<small>off keeps terminal output on this computer</small></div>
                 <div class="ctl"><button class="toggle" role="switch" id="terminal" aria-checked="false" aria-label="Terminal text online"></button></div>
               </div>
@@ -253,6 +257,22 @@
               <div class="row">
                 <div class="lbl">Browsers and Electron apps<small>On by default: Speak All turns on accessibility so Obsidian, VS Code, Chrome… share their text. Restart those apps once after installing</small></div>
                 <div class="ctl"><button id="a11yon" class="sbtn ghost" title="Turn accessibility on again and add apps installed since">Apply again</button></div>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="right-click">
+            <div class="sec-head"><svg class="i acc"><use href="#i-globe"/></svg><div><h3>Right-click menus</h3><p>Speak selection, from here, the whole page, pause and stop</p></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Chrome<small id="chromestate">Add the Speak All extension once: on the page that opens, turn on <b>Developer mode</b>, click <b>Load unpacked</b> and choose the folder that opens</small></div>
+                <div class="ctl"><button id="chromesetup" class="sbtn ghost">Add to Chrome</button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Mouse button<small id="mousestate">Open the Speak menu with a spare mouse button (side/thumb buttons work best). Needs Input Remapper: <code>sudo apt install input-remapper</code></small></div>
+                <div class="ctl"><button id="mousedetect" class="sbtn ghost" title="Press this, then the mouse button to use">Choose button</button><button id="mouseoff" class="sbtn ghost">Remove</button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Files<small>Right-click a document → <b>Read aloud with Speak All</b></small></div>
               </div>
             </div>
           </section>
@@ -287,6 +307,19 @@
               <div class="row">
                 <div class="lbl">Highlight spoken word</div>
                 <div class="ctl"><button class="toggle" role="switch" id="wordhl" aria-checked="true" aria-label="Highlight spoken word"></button></div>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="startup">
+            <div class="sec-head"><svg class="i acc"><use href="#i-play-s"/></svg><div><h3>Startup</h3></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Start at login<small>open Speak All when you log in</small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="autostart" aria-checked="false" aria-label="Start at login"></button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Start minimized<small>only the top-bar icon at login · click it to open the window</small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="autostartmin" aria-checked="false" aria-label="Start minimized"></button></div>
               </div>
             </div>
           </section>

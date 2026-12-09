@@ -301,6 +301,7 @@ impl Daemon {
         let common = serde_json::json!({
             "rate": rate,
             "local_only": cfg.privacy.local_only,
+            "online_only": cfg.routing.online_only,
             "profile": cfg.routing.profile,
             "consent_third_party": cfg.privacy.consent_third_party,
             "local_voice_installed": self.router.kokoro.installed() || self.router.piper.installed(),
@@ -538,11 +539,31 @@ impl Daemon {
                         "off" => false,
                         _ => !c.privacy.local_only,
                     };
+                    if c.privacy.local_only {
+                        c.routing.online_only = false;
+                    }
                     let _ = c.save();
                     c.privacy.local_only
                 };
                 notify("Speak All", if on { "Local-only mode: text stays on this computer" } else { "Online voices enabled" });
                 Response::ok(if on { "Local-only mode on" } else { "Local-only mode off" })
+            }
+            Request::OnlineOnly { mode } => {
+                let on = {
+                    let mut c = self.cfg.write().unwrap();
+                    c.routing.online_only = match mode.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => !c.routing.online_only,
+                    };
+                    if c.routing.online_only {
+                        c.privacy.local_only = false;
+                    }
+                    let _ = c.save();
+                    c.routing.online_only
+                };
+                notify("Speak All", if on { "Online voices only: no offline fallback" } else { "Offline voice fallback enabled" });
+                Response::ok(if on { "Online-only mode on" } else { "Online-only mode off" })
             }
             Request::Reload => match Config::load() {
                 Ok(c) => {
@@ -615,6 +636,10 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::task::spawn_blocking(|| {
         if let Some(kind) = crate::setup::ensure_files_menu() {
             tracing::info!("Files right-click menu: {kind}");
+        }
+        let browsers = crate::setup::ensure_browser_host();
+        if !browsers.is_empty() {
+            tracing::info!("browser right-click host registered: {}", browsers.join(", "));
         }
     });
 

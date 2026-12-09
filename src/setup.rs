@@ -203,6 +203,38 @@ pub fn ensure_files_menu() -> Option<&'static str> {
     Some("script")
 }
 
+/// Chrome right-click menu: register the native messaging host with every Chrome-family
+/// browser that has a profile folder, so the Speak All extension can reach the daemon.
+/// Returns the browsers registered.
+pub fn ensure_browser_host() -> Vec<&'static str> {
+    let Some(cfg) = dirs::config_dir() else { return vec![] };
+    let Ok(exe) = std::env::current_exe() else { return vec![] };
+    let body = serde_json::to_string_pretty(&crate::native_host::manifest(&exe.to_string_lossy())).unwrap_or_default();
+    let browsers = [
+        ("Chrome", "google-chrome"),
+        ("Chrome Beta", "google-chrome-beta"),
+        ("Chromium", "chromium"),
+        ("Brave", "BraveSoftware/Brave-Browser"),
+        ("Edge", "microsoft-edge"),
+        ("Vivaldi", "vivaldi"),
+    ];
+    let mut done = vec![];
+    for (name, dir) in browsers {
+        let root = cfg.join(dir);
+        if !root.is_dir() {
+            continue;
+        }
+        let f = root.join("NativeMessagingHosts").join(format!("{}.json", crate::native_host::HOST_NAME));
+        if std::fs::read_to_string(&f).ok().as_deref() != Some(body.as_str()) {
+            if std::fs::create_dir_all(f.parent().unwrap()).is_err() || std::fs::write(&f, &body).is_err() {
+                continue;
+            }
+        }
+        done.push(name);
+    }
+    done
+}
+
 /// Turn desktop accessibility on: persistently (GNOME setting) and for the running session.
 pub fn accessibility() -> anyhow::Result<i32> {
     let electron = ensure_accessibility();

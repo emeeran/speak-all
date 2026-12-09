@@ -17,7 +17,7 @@ const PAGES = [
   { id: "voice", label: "Voice", icon: "voice", desc: "How Speak All sounds, online and offline" },
   { id: "privacy", label: "Privacy", icon: "privacy", desc: "Choose what may leave this computer" },
   { id: "shortcuts", label: "Shortcuts", icon: "keys", desc: "Keys that work in any app" },
-  { id: "general", label: "General", icon: "system", desc: "Appearance and diagnostics" },
+  { id: "general", label: "General", icon: "system", desc: "Appearance, startup and diagnostics" },
 ];
 
 // Search index: which page/section a query should jump to.
@@ -36,6 +36,8 @@ const INDEX = [
   ["general", "theme", "Appearance", "theme dark light sepia grey gray appearance text size highlight"],
   ["shortcuts", "global-keys", "Global shortcuts", "shortcut hotkey keyboard keys register gnome change assign conflict screen reader"],
   ["shortcuts", "cursor-tips", "Reading from the cursor", "cursor caret accessibility electron obsidian vscode chrome terminal"],
+  ["shortcuts", "right-click", "Right-click menus", "right click context menu chrome browser extension mouse button side thumb input remapper files"],
+  ["general", "startup", "Startup", "start login autostart boot minimized tray hidden background"],
   ["general", "diagnostics", "Diagnostics", "diagnostics doctor check logs engines breaker status"],
   ["general", "licences", "About", "about version licence license"],
 ].map(([page, key, label, kw]) => ({ page, key, label, kw: (label + " " + kw).toLowerCase() }));
@@ -178,6 +180,7 @@ function render(s) {
   let label = "☁ Online", online = true;
   if (info.local_only || info.profile === "private" || info.profile === "local-only") [label, online] = ["⌂ Local", false];
   else if (!info.consent_third_party) [label, online] = ["⌂ Offline", false];
+  else if (info.online_only) label = "☁ Online only";
   $("path").textContent = label;
   $("path").classList.toggle("online", online);
 
@@ -376,6 +379,7 @@ async function loadConfig() {
   config = r.data;
   setToggle("consent", config.privacy.consent_third_party);
   setToggle("localonly", config.privacy.local_only);
+  setToggle("onlineonly", config.routing.online_only);
   setToggle("terminal", config.privacy.terminal_to_third_party);
   setToggle("autolang", config.voice.auto_language);
   $("volume").value = config.voice.volume;
@@ -455,7 +459,58 @@ onToggle("consent", async (on) => {
   const r = await configure({ privacy: { consent_third_party: on }, routing: { profile: on ? "best-quality" : "private" } });
   return r.ok;
 });
-onToggle("localonly", async (on) => (await send({ cmd: "local_only", mode: on ? "on" : "off" }, { quiet: false })).ok);
+// Local only and online only exclude each other: reload so the other switch follows.
+onToggle("localonly", async (on) => { const ok = (await send({ cmd: "local_only", mode: on ? "on" : "off" }, { quiet: false })).ok; await loadConfig(); return ok; });
+onToggle("onlineonly", async (on) => { const ok = (await send({ cmd: "online_only", mode: on ? "on" : "off" }, { quiet: false })).ok; await loadConfig(); return ok; });
+// Start at login (writes ~/.config/autostart/speak-all-gui.desktop).
+function renderAutostart(a) {
+  setToggle("autostart", a.enabled);
+  setToggle("autostartmin", a.minimized);
+  $("autostartmin").disabled = !a.enabled;
+  $("autostartmin").closest(".row").classList.toggle("dim", !a.enabled);
+}
+async function setAutostart(enabled, minimized) {
+  try {
+    renderAutostart(await invoke("autostart_set", { enabled, minimized }));
+    toast(!enabled ? "Won't start at login" : minimized ? "Starts at login, minimized to the top bar" : "Starts at login", "success");
+    return true;
+  } catch (e) { toast(String(e), "error"); return false; }
+}
+invoke("autostart_get").then(renderAutostart).catch(() => {});
+onToggle("autostart", (on) => setAutostart(on, $("autostartmin").getAttribute("aria-checked") === "true"));
+onToggle("autostartmin", (on) => setAutostart(true, on));
+// Right-click menus: Chrome extension and mouse button.
+async function chromeState() {
+  try {
+    const s = await invoke("chrome_status");
+    const added = s.browsers.filter((b) => b.installed).map((b) => b.name);
+    if (added.length) {
+      $("chromestate").textContent = `Added to ${added.join(", ")} · right-click any page → Speak All`;
+      $("chromesetup").textContent = "Open again";
+    }
+  } catch (_) {}
+}
+chromeState();
+$("chromesetup").addEventListener("click", async () => {
+  try {
+    const folder = await invoke("chrome_setup");
+    toast(`In Chrome: Developer mode → Load unpacked → ${folder}`, "info");
+  } catch (e) { toast(String(e), "error"); }
+});
+async function mouseCall(button) {
+  const btn = $(button === "off" ? "mouseoff" : "mousedetect");
+  btn.disabled = true;
+  if (button === "detect") toast("Press the mouse button to use for the Speak menu…", "info");
+  try {
+    const out = await invoke("mouse_button", { button });
+    $("mousestate").textContent = out.split("\n")[0];
+    toast(out.split("\n")[0], "success");
+  } catch (e) { toast(String(e).trim().split("\n").pop(), "error"); }
+  btn.disabled = false;
+}
+$("mousedetect").addEventListener("click", () => mouseCall("detect"));
+$("mouseoff").addEventListener("click", () => mouseCall("off"));
+window.addEventListener("focus", chromeState);
 onToggle("terminal", async (on) => (await configure({ privacy: { terminal_to_third_party: on } })).ok);
 
 // Appearance (stored in the window, not the daemon).

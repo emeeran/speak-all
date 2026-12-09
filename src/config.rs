@@ -54,6 +54,9 @@ pub struct RoutingCfg {
     pub chunk_chars: usize,
     /// Synthesized chunks kept ready ahead of playback.
     pub lookahead_chunks: usize,
+    /// Online voices only: never fall back to an offline voice (except for text the privacy
+    /// rules keep on this computer, such as detected secrets).
+    pub online_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +194,7 @@ impl Default for RoutingCfg {
             first_chunk_chars: 160,
             chunk_chars: 1200,
             lookahead_chunks: 2,
+            online_only: false,
         }
     }
 }

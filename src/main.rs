@@ -9,6 +9,8 @@ mod docs;
 mod engines;
 mod hotkeys;
 mod ipc;
+mod mouse;
+mod native_host;
 mod setup;
 mod text;
 
@@ -90,6 +92,11 @@ enum Cmd {
         #[arg(default_value = "toggle")]
         mode: String,
     },
+    /// Use online voices only, never the offline voice: on | off | toggle
+    OnlineOnly {
+        #[arg(default_value = "toggle")]
+        mode: String,
+    },
     /// Reload the configuration file
     Reload,
     /// Stop the daemon
@@ -107,6 +114,11 @@ enum Cmd {
     },
     /// Turn on desktop accessibility so read-cursor works in browsers and Electron apps
     SetupAccessibility,
+    /// Open the Speak menu with a mouse button (via Input Remapper): detect | middle | side | extra | forward | back | off
+    MouseButton {
+        #[arg(default_value = "detect")]
+        button: String,
+    },
     SetupHotkeys {
         #[arg(long)]
         apply: bool,
@@ -219,6 +231,8 @@ fn path_label(info: &serde_json::Value) -> String {
         "⌂ local only".into()
     } else if info["consent_third_party"] != true {
         "⌂ local (online voices not enabled: run `speak-all setup`)".into()
+    } else if info["online_only"] == true {
+        "☁ online voices only (no offline fallback)".into()
     } else {
         "☁ online voices (Edge) with ⌂ local fallback".into()
     }
@@ -226,6 +240,10 @@ fn path_label(info: &serde_json::Value) -> String {
 
 #[tokio::main]
 async fn main() {
+    // Chrome starts the native messaging host as `speak-all chrome-extension://ID/`.
+    if let Some(origin) = std::env::args().nth(1).filter(|a| native_host::is_invocation(a)) {
+        std::process::exit(native_host::run(&origin).await);
+    }
     let cli = Cli::parse();
     if matches!(cli.cmd, Cmd::Daemon) {
         tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
@@ -248,6 +266,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Cmd::Setup => return setup::interactive().await,
         Cmd::SetupAccessibility => return setup::accessibility(),
+        Cmd::MouseButton { button } => return mouse::command(&config::Config::load()?, &button),
         Cmd::Hotkeys { action, json } => return hotkeys_cmd(action, json),
         Cmd::Menu => return open_menu(),
         Cmd::SetupHotkeys { apply } => return setup::hotkeys(apply),
@@ -328,6 +347,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             return Ok(print(&r));
         }
         Cmd::LocalOnly { mode } => Request::LocalOnly { mode },
+        Cmd::OnlineOnly { mode } => Request::OnlineOnly { mode },
         Cmd::Reload => Request::Reload,
         Cmd::Shutdown => {
             if tokio::net::UnixStream::connect(socket_path()).await.is_err() {

@@ -148,6 +148,37 @@ check "hotkeys undo read-selection" "$CLI" hotkeys undo read-selection
 now=$("$CLI" hotkeys --json | python3 -c 'import json,sys; print(next(a["keys"] for a in json.load(sys.stdin)["actions"] if a["id"]=="read-selection"))')
 [ "$now" = "$old" ] && ok "undo restored '$old'" || bad "undo restored '$old'" "now '$now'"
 
+section "Online only / local only"
+check "online-only on" "$CLI" online-only on
+"$CLI" status | grep -q "online voices only" && ok "status shows online voices only" || bad "status shows online voices only" "$("$CLI" status | head -1)"
+"$CLI" local-only on >/dev/null
+"$CLI" config | grep -qE '^online_only = false' && ok "local-only turns online-only off" || bad "local-only turns online-only off"
+"$CLI" local-only off >/dev/null
+check "online-only off" "$CLI" online-only off
+
+section "Chrome right-click (native messaging host)"
+host() { python3 - "$1" "$2" <<'PY'
+import json, struct, subprocess, sys
+b = sys.argv[2].encode()
+p = subprocess.run(["/usr/bin/speak-all", sys.argv[1]], input=struct.pack("=I", len(b)) + b, capture_output=True, timeout=15)
+n = struct.unpack("=I", p.stdout[:4])[0]
+print(json.loads(p.stdout[4:4 + n])["ok"])
+PY
+}
+EXT="chrome-extension://nijhhbeppbnhjciaiaanjhmnhapkmgba/"
+[ "$(host "$EXT" '{"action":"say","text":"Chrome right click test."}')" = True ] && ok "host: say" || bad "host: say"
+wait_status 15 "^[▶⏸]" && ok "reading text from the extension" || bad "reading text from the extension"
+[ "$(host "$EXT" '{"action":"stop"}')" = True ] && ok "host: stop" || bad "host: stop"
+[ "$(host "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/" '{"action":"stop"}')" = False ] && ok "host refuses other extensions" || bad "host refuses other extensions"
+reg=0
+for d in google-chrome chromium BraveSoftware/Brave-Browser microsoft-edge vivaldi; do
+  [ -d "$HOME/.config/$d" ] || continue
+  f="$HOME/.config/$d/NativeMessagingHosts/com.speakall.host.json"
+  grep -q '"/usr/bin/speak-all"' "$f" 2>/dev/null && reg=$((reg+1)) || bad "host registered for $d"
+done
+[ $reg -gt 0 ] && ok "host registered for $reg browser(s)"
+[ -f /usr/share/speak-all/chrome-extension/manifest.json ] && ok "extension files installed" || bad "extension files installed"
+
 section "Context menus"
 check "Speak menu pops up" bash -c "'$CLI' menu && for i in \$(seq 20); do pgrep -f 'speak-all-gui --menu' >/dev/null && exit 0; sleep 0.25; done; exit 1"
 pkill -f "speak-all-gui --menu"

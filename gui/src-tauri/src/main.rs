@@ -177,6 +177,57 @@ async fn setup_accessibility() -> Result<String, String> {
     run(tokio::process::Command::new(cli_binary()).arg("setup-accessibility")).await.map(|s| s.trim().replace('\n', " "))
 }
 
+// ── Chrome right-click menu and mouse button ─────────────────────────────────────
+
+const EXTENSION_ID: &str = "nijhhbeppbnhjciaiaanjhmnhapkmgba";
+
+fn extension_folder() -> Option<PathBuf> {
+    [PathBuf::from("/usr/share/speak-all/chrome-extension"), PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/chrome")]
+        .into_iter()
+        .find(|p| p.join("manifest.json").exists())
+}
+
+/// Chrome-family browsers (by profile folder) and whether the Speak All extension is added.
+#[tauri::command]
+fn chrome_status() -> Value {
+    let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    let mut browsers = vec![];
+    for (name, dir) in [("Chrome", "google-chrome"), ("Chromium", "chromium"), ("Brave", "BraveSoftware/Brave-Browser"), ("Edge", "microsoft-edge"), ("Vivaldi", "vivaldi")] {
+        let root = cfg.join(dir);
+        if !root.is_dir() {
+            continue;
+        }
+        // Profiles: Default, Profile 1, … each with (Secure) Preferences listing its extensions.
+        let installed = std::fs::read_dir(&root).into_iter().flatten().flatten().any(|p| {
+            ["Secure Preferences", "Preferences"].iter().any(|f| std::fs::read_to_string(p.path().join(f)).map(|s| s.contains(EXTENSION_ID)).unwrap_or(false))
+        });
+        browsers.push(json!({"name": name, "installed": installed}));
+    }
+    json!({"folder": extension_folder().map(|p| p.to_string_lossy().into_owned()), "browsers": browsers})
+}
+
+/// Open the extensions page in Chrome and the extension's folder, for "Load unpacked".
+#[tauri::command]
+fn chrome_setup() -> Result<String, String> {
+    let folder = extension_folder().ok_or("the Chrome extension isn't installed with this copy of Speak All")?;
+    let browser = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"]
+        .into_iter()
+        .find(|b| std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(b).is_file())).unwrap_or(false))
+        .ok_or("no Chrome-family browser found")?;
+    std::process::Command::new(browser).arg("chrome://extensions/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| e.to_string())?;
+    std::process::Command::new("xdg-open").arg(&folder).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| e.to_string())?;
+    Ok(folder.to_string_lossy().into_owned())
+}
+
+/// `speak-all mouse-button BUTTON` (detect waits up to 10 s for a press).
+#[tauri::command]
+async fn mouse_button(button: String) -> Result<String, String> {
+    if !matches!(button.as_str(), "detect" | "middle" | "side" | "extra" | "forward" | "back" | "off") {
+        return Err(format!("unknown button {button}"));
+    }
+    run(tokio::process::Command::new(cli_binary()).args(["mouse-button", &button])).await.map(|s| s.trim().to_string())
+}
+
 /// Every global shortcut with its default, previous binding and conflicts.
 #[tauri::command]
 async fn hotkeys_list() -> Result<Value, String> {
@@ -266,6 +317,50 @@ async fn menu_action(window: tauri::WebviewWindow, action: String) -> Result<(),
 }
 
 /// The small "Speak…" menu opened by `speak-all menu` (a global shortcut).
+// ── Start at login (XDG autostart) ──────────────────────────────────────────────
+
+fn autostart_file() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("autostart/speak-all-gui.desktop")
+}
+
+/// {enabled, minimized}: whether Speak All starts at login, and hidden in the top bar.
+#[tauri::command]
+fn autostart_get() -> Value {
+    match std::fs::read_to_string(autostart_file()) {
+        Ok(s) => {
+            let enabled = !s.lines().any(|l| l.trim() == "Hidden=true" || l.trim() == "X-GNOME-Autostart-enabled=false");
+            json!({"enabled": enabled, "minimized": s.contains("--minimized")})
+        }
+        Err(_) => json!({"enabled": false, "minimized": false}),
+    }
+}
+
+#[tauri::command]
+fn autostart_set(enabled: bool, minimized: bool) -> Result<Value, String> {
+    let f = autostart_file();
+    if !enabled {
+        if f.exists() {
+            std::fs::remove_file(&f).map_err(|e| e.to_string())?;
+        }
+        return Ok(autostart_get());
+    }
+    std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
+    let exec = if minimized { "speak-all-gui --minimized" } else { "speak-all-gui" };
+    let body = format!(
+        "[Desktop Entry]\nType=Application\nName=Speak All\nComment=Read any text on your desktop aloud\nExec={exec}\nIcon=speak-all-gui\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=3\n"
+    );
+    std::fs::write(&f, body).map_err(|e| e.to_string())?;
+    Ok(autostart_get())
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 fn open_menu_window(app: &tauri::App) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, "menu", WebviewUrl::App("menu.html".into()))
         .title("Speak All")
@@ -296,13 +391,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         tray = tray.icon(icon.clone());
     }
     tray.on_menu_event(|app, ev| match ev.id().as_ref() {
-        "show" => {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
-        }
+        "show" => show_main(app),
         "quit" => app.exit(0),
         other => {
             if let Ok(req) = request_for(other) {
@@ -323,17 +412,39 @@ fn main() {
     let menu_mode = args.iter().any(|a| a == "--menu");
     // "Open with Speak All" / `speak-all-gui FILE|URL`: start reading it once the window is up.
     let initial = args.iter().find(|a| !a.starts_with('-')).cloned();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    // Started at login with "Start minimized": only the top-bar icon, no window.
+    let minimized = args.iter().any(|a| a == "--minimized");
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    if !menu_mode {
+        // A second launch (app grid, "Open with") shows the running window instead.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            show_main(app);
+            if let Some(arg) = argv.iter().skip(1).find(|a| !a.starts_with('-')).cloned() {
+                let target = std::fs::canonicalize(arg.strip_prefix("file://").unwrap_or(&arg))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(arg);
+                tauri::async_runtime::spawn(async move {
+                    let _ = daemon(serde_json::json!({"cmd": "open", "target": target, "from_start": false})).await;
+                });
+            }
+        }));
+    }
+    builder
         .setup(move |app| {
             if menu_mode {
                 open_menu_window(app)?;
                 return Ok(());
             }
-            let main_cfg = app.config().app.windows.iter().find(|w| w.label == "main").cloned().ok_or("no main window in tauri.conf.json")?;
-            WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?.build()?;
-            if let Err(e) = build_tray(app) {
+            let tray = build_tray(app);
+            if let Err(e) = &tray {
                 eprintln!("speak-all-gui: no tray icon: {e}");
+            }
+            let main_cfg = app.config().app.windows.iter().find(|w| w.label == "main").cloned().ok_or("no main window in tauri.conf.json")?;
+            // Hidden needs the tray icon to bring it back; without one, start minimized instead.
+            let hide = minimized && tray.is_ok() && initial.is_none();
+            let w = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?.visible(!hide).build()?;
+            if minimized && !hide && initial.is_none() {
+                let _ = w.minimize();
             }
             if let Some(arg) = initial.clone() {
                 let target = if arg.contains("://") && !arg.starts_with("file://") {
@@ -348,7 +459,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, doctor, setup_hotkeys, install_offline_voice, hotkeys_list, hotkey_set, hotkey_undo, hotkey_reset, setup_accessibility, menu_action])
+        .invoke_handler(tauri::generate_handler![daemon, doctor, setup_hotkeys, install_offline_voice, hotkeys_list, hotkey_set, hotkey_undo, hotkey_reset, setup_accessibility, menu_action, autostart_get, autostart_set, chrome_status, chrome_setup, mouse_button])
         .run(tauri::generate_context!())
         .expect("error while running Speak All");
 }
