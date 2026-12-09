@@ -1,0 +1,15 @@
+[Unit]
+Description=Speak All text-to-speech daemon
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/speak-all daemon
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+MemoryHigh=300M
+
+[Install]
+WantedBy=graphical-session.target

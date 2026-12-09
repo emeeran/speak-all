@@ -1,0 +1,78 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Speak All",
+  "mainBinaryName": "speak-all-gui",
+  "version": "0.2.0",
+  "identifier": "org.speakall.SpeakAll",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "cargo build --release -p speak-all"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Speak All",
+        "width": 940,
+        "height": 640,
+        "minWidth": 760,
+        "minHeight": 520,
+        "create": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb"
+    ],
+    "category": "Utility",
+    "shortDescription": "Read any text on your desktop aloud",
+    "longDescription": "Speak All reads selected text in any window (terminals included), text from the cursor to the end, documents (PDF, EPUB, MOBI, Markdown, TXT) and web pages aloud in a natural voice. Free online neural voices with an offline fallback.",
+    "license": "GPL-3.0-or-later",
+    "copyright": "Speak All contributors",
+    "publisher": "Speak All contributors",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "linux": {
+      "deb": {
+        "section": "sound",
+        "desktopTemplate": "../../packaging/deb/speak-all.desktop",
+        "depends": [
+          "python3",
+          "python3-gi",
+          "gir1.2-atspi-2.0",
+          "pipewire-bin | alsa-utils | ffmpeg",
+          "wl-clipboard | xclip",
+          "poppler-utils",
+          "libnotify-bin",
+          "curl"
+        ],
+        "recommends": [
+          "xclip",
+          "wl-clipboard",
+          "python3-venv",
+          "python3-nautilus"
+        ],
+        "files": {
+          "/usr/bin/speak-all": "../../target/release/speak-all",
+          "/usr/share/speak-all/helpers/atspi_helper.py": "../../helpers/atspi_helper.py",
+          "/usr/share/speak-all/helpers/kokoro_helper.py": "../../helpers/kokoro_helper.py",
+          "/usr/share/speak-all/helpers/piper_helper.py": "../../helpers/piper_helper.py",
+          "/usr/share/speak-all/scripts/install-local-voice.sh": "../../scripts/install-local-voice.sh",
+          "/usr/lib/systemd/user/speak-all.service": "../../packaging/deb/speak-all.service",
+          "/usr/share/doc/speak-all/README.md": "../../README.md",
+          "/usr/share/nautilus-python/extensions/speak_all.py": "../../packaging/nautilus/speak_all.py"
+        }
+      }
+    }
+  }
+}

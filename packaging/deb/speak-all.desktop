@@ -1,0 +1,29 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+GenericName=Text to Speech Reader
+Comment={{comment}}
+Exec={{exec}} %f
+Icon={{icon}}
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=tts;text to speech;read aloud;speech;accessibility;pdf;epub;
+MimeType=application/pdf;application/epub+zip;application/x-mobipocket-ebook;application/vnd.amazon.mobi8-ebook;text/markdown;text/plain;text/html;
+StartupWMClass=speak-all-gui
+Actions=menu;read-selection;read-cursor;stop;
+
+[Desktop Action menu]
+Name=Speak menu…
+Exec=speak-all menu
+
+[Desktop Action read-selection]
+Name=Speak selection
+Exec=speak-all read-selection
+
+[Desktop Action read-cursor]
+Name=Speak from cursor
+Exec=speak-all read-cursor
+
+[Desktop Action stop]
+Name=Stop reading
+Exec=speak-all stop

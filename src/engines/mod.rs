@@ -1,9 +1,10 @@
-//! Speech engines (PRD §8): Edge TTS (primary), gTTS (language coverage), Kokoro (local
-//! fallback) and speech-dispatcher (last resort, so speech never fails silently).
+//! Speech engines (PRD §8): Edge TTS (primary), gTTS (language coverage), and the natural
+//! offline voices Kokoro and Piper. No robotic formant voices are used.
 
 pub mod edge;
 pub mod edge_gec;
 pub mod gtts;
+pub mod helper;
 pub mod kokoro;
 pub mod router;
 
@@ -25,8 +26,6 @@ pub struct WordTiming {
 pub enum Speech {
     /// Mono f32 PCM at `SAMPLE_RATE`.
     Pcm { samples: Vec<f32>, words: Vec<WordTiming> },
-    /// Spoken by an external program that plays audio itself (speech-dispatcher).
-    External { text: String, lang: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -35,7 +34,7 @@ pub enum EngineId {
     Edge,
     Gtts,
     Kokoro,
-    System,
+    Piper,
 }
 
 impl EngineId {
@@ -48,7 +47,7 @@ impl EngineId {
             EngineId::Edge => "edge",
             EngineId::Gtts => "gtts",
             EngineId::Kokoro => "kokoro",
-            EngineId::System => "system",
+            EngineId::Piper => "piper",
         }
     }
 }

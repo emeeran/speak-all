@@ -7,6 +7,7 @@ mod config;
 mod daemon;
 mod docs;
 mod engines;
+mod hotkeys;
 mod ipc;
 mod setup;
 mod text;
@@ -39,6 +40,10 @@ enum Cmd {
     ReadSelection,
     /// Read from the text cursor to the end
     ReadCursor,
+    /// Read the selected text, or from the cursor when nothing is selected (press again to pause/resume)
+    Read,
+    /// Pop up the Speak menu (speak selection, from cursor, pause, stop)
+    Menu,
     /// Open and read a file (pdf, epub, mobi, azw3, md, txt, html) or a web page URL
     Open {
         target: String,
@@ -92,6 +97,16 @@ enum Cmd {
     /// First-run setup: online-voice consent, local voice, shortcuts
     Setup,
     /// Register global keyboard shortcuts (GNOME) or print snippets for other desktops
+    /// List, change or reset global shortcuts
+    Hotkeys {
+        #[command(subcommand)]
+        action: Option<HotkeysCmd>,
+        /// Print as JSON (for the app)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn on desktop accessibility so read-cursor works in browsers and Electron apps
+    SetupAccessibility,
     SetupHotkeys {
         #[arg(long)]
         apply: bool,
@@ -145,6 +160,18 @@ async fn send(req: &Request) -> anyhow::Result<Response> {
 
 fn start_daemon() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
+    // Installed: let the systemd user service own the daemon, so the two never compete.
+    if exe == std::path::Path::new("/usr/bin/speak-all")
+        && std::process::Command::new("systemctl")
+            .args(["--user", "start", "speak-all.service"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
     let log = config::cache_dir().join("daemon.log");
     std::fs::create_dir_all(config::cache_dir())?;
     let logf = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
@@ -220,6 +247,9 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             return Ok(0);
         }
         Cmd::Setup => return setup::interactive().await,
+        Cmd::SetupAccessibility => return setup::accessibility(),
+        Cmd::Hotkeys { action, json } => return hotkeys_cmd(action, json),
+        Cmd::Menu => return open_menu(),
         Cmd::SetupHotkeys { apply } => return setup::hotkeys(apply),
         Cmd::Doctor { online } => return setup::doctor(online).await,
         Cmd::ClearCache => {
@@ -234,15 +264,15 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Cmd::CaptureProbe { cursor } => {
             let cfg = config::Config::load()?;
-            let c = if cursor { capture::from_cursor(&cfg).await } else { capture::selection(&cfg).await };
+            let c = if cursor { capture::from_cursor(&cfg).await } else { capture::selection(&cfg).await.ok_or_else(|| "nothing captured".to_string()) };
             match c {
-                Some(c) => {
+                Ok(c) => {
                     let profile = c.profile();
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({"capture": c, "profile": profile, "cleaned": text::clean::clean(&c.text, profile, &cfg.clean_options())}))?);
                     return Ok(0);
                 }
-                None => {
-                    eprintln!("nothing captured");
+                Err(why) => {
+                    eprintln!("{why}");
                     return Ok(1);
                 }
             }
@@ -257,10 +287,11 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 Some(p) => Some(p.parse::<text::Profile>().map_err(anyhow::Error::msg)?),
                 None => None,
             };
-            Request::Say { text: t, profile, lang: None }
+            Request::Say { text: t, profile, lang: None, local: false }
         }
         Cmd::ReadSelection => Request::ReadSelection,
         Cmd::ReadCursor => Request::ReadCursor,
+        Cmd::Read => Request::Read,
         Cmd::Open { target, from_start } => {
             let target = if target.contains("://") {
                 target
@@ -308,4 +339,83 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     };
     let r = send(&req).await?;
     Ok(print(&r))
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum HotkeysCmd {
+    /// Assign a shortcut, e.g. `speak-all hotkeys set read-cursor Super+Alt+R` ("none" removes it)
+    Set { action: String, keys: String },
+    /// Go back to the default shortcut (all actions when none is given)
+    Reset { action: Option<String> },
+    /// Go back to the shortcut an action had before its last change
+    Undo { action: String },
+}
+
+fn hotkeys_cmd(action: Option<HotkeysCmd>, json: bool) -> anyhow::Result<i32> {
+    let mut cfg = config::Config::load()?;
+    let changed = match action {
+        None => false,
+        Some(HotkeysCmd::Set { action, keys }) => {
+            hotkeys::set(&mut cfg, &action, &keys)?;
+            true
+        }
+        Some(HotkeysCmd::Undo { action }) => {
+            let prev = cfg.hotkeys.previous.get(&action).cloned().ok_or_else(|| anyhow::anyhow!("{action} has no previous shortcut"))?;
+            hotkeys::set(&mut cfg, &action, &prev)?;
+            true
+        }
+        Some(HotkeysCmd::Reset { action }) => {
+            let ids: Vec<&str> = match &action {
+                Some(a) => vec![hotkeys::action(a).ok_or_else(|| anyhow::anyhow!("unknown action {a:?}"))?.id],
+                None => hotkeys::ACTIONS.iter().map(|a| a.id).collect(),
+            };
+            for id in ids {
+                hotkeys::set(&mut cfg, id, hotkeys::action(id).unwrap().default)?;
+            }
+            true
+        }
+    };
+    if changed {
+        cfg.save()?;
+        // Re-register so the desktop uses the new keys right away (GNOME).
+        if hotkeys::is_gnome() {
+            let out = std::process::Command::new(std::env::current_exe()?).args(["setup-hotkeys", "--apply"]).output()?;
+            if !out.status.success() {
+                anyhow::bail!("saved, but registering with GNOME failed: {}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+    }
+    let list = hotkeys::list(&cfg);
+    if json {
+        println!("{}", serde_json::to_string(&list)?);
+    } else {
+        for a in list["actions"].as_array().into_iter().flatten() {
+            let keys = a["pretty"].as_str().filter(|s| !s.is_empty()).unwrap_or("(none)");
+            let mut line = format!("{:<16} {:<20} {}", a["id"].as_str().unwrap_or(""), keys, a["label"].as_str().unwrap_or(""));
+            if let Some(p) = a["previous_pretty"].as_str().filter(|s| !s.is_empty()) {
+                line.push_str(&format!("  (was {p})"));
+            }
+            for c in a["conflicts"].as_array().into_iter().flatten() {
+                line.push_str(&format!("  ⚠ also {}", c.as_str().unwrap_or("")));
+            }
+            println!("{line}");
+        }
+    }
+    Ok(0)
+}
+
+/// Start the desktop app in pop-up menu mode, detached (a global shortcut runs this).
+fn open_menu() -> anyhow::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("speak-all-gui"))).filter(|p| p.is_file());
+    let gui = beside.unwrap_or_else(|| "speak-all-gui".into());
+    std::process::Command::new(&gui)
+        .arg("--menu")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("can't start {} (is the Speak All desktop app installed?): {e}", gui.display()))?;
+    Ok(0)
 }

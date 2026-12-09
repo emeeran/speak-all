@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B6FE0"/>
+      <stop offset="1" stop-color="#1E3F8F"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <!-- speech bubble -->
+  <path d="M250 300 h400 a70 70 0 0 1 70 70 v220 a70 70 0 0 1 -70 70 h-220 l-120 100 v-100 h-60 a70 70 0 0 1 -70 -70 v-220 a70 70 0 0 1 70 -70 z" fill="#FFFFFF"/>
+  <!-- text lines -->
+  <rect x="270" y="400" width="300" height="34" rx="17" fill="#3B6FE0"/>
+  <rect x="270" y="470" width="220" height="34" rx="17" fill="#3B6FE0"/>
+  <rect x="270" y="540" width="260" height="34" rx="17" fill="#3B6FE0"/>
+  <!-- sound waves -->
+  <path d="M770 400 a160 160 0 0 1 0 200" fill="none" stroke="#FFFFFF" stroke-width="44" stroke-linecap="round"/>
+  <path d="M840 330 a260 260 0 0 1 0 340" fill="none" stroke="#9CC0FF" stroke-width="44" stroke-linecap="round"/>
+</svg>

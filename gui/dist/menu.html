@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Speak All</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
+    .pm { height: 100%; display: flex; flex-direction: column; background: var(--editor); border: 1px solid var(--border);
+          border-radius: 10px; padding: 6px; font-size: 13px; color: var(--text); }
+    .pm h1 { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 4px 8px 6px; }
+    .pm button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px;
+                 background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+    .pm button:hover, .pm button.sel { background: var(--accent-soft); }
+    .pm button span { flex: 1; }
+    .pm button kbd { opacity: .75; }
+    .pm hr { border: 0; border-top: 1px solid var(--border); margin: 4px 6px; }
+  </style>
+</head>
+<body>
+  <div class="pm" role="menu" aria-label="Speak All">
+    <h1>Speak All</h1>
+    <button role="menuitem" data-a="selection"><span>Speak selection</span><kbd>1</kbd></button>
+    <button role="menuitem" data-a="cursor"><span>Speak from cursor</span><kbd>2</kbd></button>
+    <button role="menuitem" data-a="toggle"><span>Pause / resume</span><kbd>3</kbd></button>
+    <button role="menuitem" data-a="stop"><span>Stop</span><kbd>4</kbd></button>
+    <hr>
+    <button role="menuitem" data-a="open"><span>Open Speak All</span><kbd>5</kbd></button>
+  </div>
+  <script src="menu.js"></script>
+</body>
+</html>

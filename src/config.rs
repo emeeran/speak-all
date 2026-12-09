@@ -17,6 +17,17 @@ pub struct Config {
     pub terminal: TerminalCfg,
     pub capture: CaptureCfg,
     pub cache: CacheCfg,
+    pub hotkeys: HotkeysCfg,
+}
+
+/// Global shortcuts (see `hotkeys.rs`). Actions not listed use their default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysCfg {
+    /// action → GNOME accelerator, e.g. `read-cursor = "<Super><Alt>r"`; "" = no shortcut.
+    pub keys: BTreeMap<String, String>,
+    /// action → the shortcut it had before the last change (shown in the app, for undo).
+    pub previous: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +85,8 @@ pub struct GttsCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalCfg {
-    /// "kokoro" or "system" (speech-dispatcher).
+    /// Preferred offline provider: "kokoro" or "piper".
+    /// The others are used as fallbacks when installed.
     pub engine: String,
     pub voice: String,
     pub per_language: BTreeMap<String, String>,
@@ -83,6 +95,10 @@ pub struct LocalCfg {
     pub idle_unload_minutes: u64,
     pub python: Option<String>,
     pub model_dir: Option<String>,
+    /// Piper voices directory (default: data dir/piper).
+    pub piper_dir: Option<String>,
+    /// Piper voice per language, e.g. en = "en_US-ljspeech-medium".
+    pub piper_voices: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +144,9 @@ pub struct CaptureCfg {
     pub timeout_ms: u64,
     /// Seconds after which an unchanged selection counts as stale (PRD S-4).
     pub stale_after_secs: u64,
+    /// Turn on desktop accessibility and the Electron accessibility flag when the
+    /// daemon starts, so Read From Cursor works in browsers and Electron apps.
+    pub accessibility: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +170,7 @@ impl Default for Config {
             terminal: TerminalCfg::default(),
             capture: CaptureCfg::default(),
             cache: CacheCfg::default(),
+            hotkeys: HotkeysCfg::default(),
         }
     }
 }
@@ -249,6 +269,8 @@ impl Default for LocalCfg {
             idle_unload_minutes: 10,
             python: None,
             model_dir: None,
+            piper_dir: None,
+            piper_voices: map(&[("en", "en_US-ljspeech-medium")]),
         }
     }
 }
@@ -289,6 +311,7 @@ impl Default for CaptureCfg {
             order: vec!["atspi".into(), "kitty".into(), "wayland-primary".into(), "x11-primary".into()],
             timeout_ms: 1500,
             stale_after_secs: 60,
+            accessibility: true,
         }
     }
 }
@@ -345,5 +368,48 @@ impl Config {
     /// Third-party engines (Edge, gTTS) are allowed at all.
     pub fn third_party_allowed(&self) -> bool {
         !self.privacy.local_only && self.routing.profile != "private" && self.routing.profile != "local-only"
+    }
+}
+
+/// Locate a bundled resource (helper script etc.): the user's data dir first (installed by
+/// scripts), then system package locations, then the source tree (development).
+pub fn resource_path(rel: &str) -> PathBuf {
+    let candidates = [
+        data_dir().join(rel),
+        PathBuf::from("/usr/share/speak-all").join(rel),
+        PathBuf::from("/usr/local/share/speak-all").join(rel),
+    ];
+    for c in &candidates {
+        if c.exists() {
+            return c.clone();
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
+}
+
+/// JSON Merge Patch (RFC 7396): objects merge recursively, `null` removes a key, anything
+/// else replaces.
+pub fn merge_json(base: &mut serde_json::Value, patch: &serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    b.remove(k);
+                } else {
+                    merge_json(b.entry(k.clone()).or_insert(serde_json::Value::Null), v);
+                }
+            }
+        }
+        (b, p) => *b = p.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn merge_patch() {
+        let mut a = serde_json::json!({"x": {"y": 1, "z": 2}, "w": 3});
+        super::merge_json(&mut a, &serde_json::json!({"x": {"y": 5, "z": null}, "n": [1]}));
+        assert_eq!(a, serde_json::json!({"x": {"y": 5}, "w": 3, "n": [1]}));
     }
 }

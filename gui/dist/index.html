@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Speak All</title>
+  <script>
+    // Apply the saved theme before first paint (no flash).
+    (function () {
+      var t = localStorage.getItem("speakall-theme") || "system";
+      if (t !== "system") document.documentElement.classList.add(t);
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Icon set: simple 24px stroke icons in the Lucide style. -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-now" viewBox="0 0 24 24"><path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/></symbol>
+      <symbol id="i-read" viewBox="0 0 24 24"><path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2zM22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/></symbol>
+      <symbol id="i-voice" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></symbol>
+      <symbol id="i-privacy" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+      <symbol id="i-keys" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M7 15h10"/></symbol>
+      <symbol id="i-appearance" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/></symbol>
+      <symbol id="i-system" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+      <symbol id="i-about" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h6"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/></symbol>
+      <symbol id="i-select" viewBox="0 0 24 24"><path d="M5 3a2 2 0 0 0-2 2M19 3a2 2 0 0 1 2 2M21 19a2 2 0 0 1-2 2M5 21a2 2 0 0 1-2-2M9 3h1M9 21h1M14 3h1M14 21h1M3 9v1M21 9v1M3 14v1M21 14v1"/></symbol>
+      <symbol id="i-cursor" viewBox="0 0 24 24"><path d="M17 22h-1a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h1M7 22h1a4 4 0 0 0 4-4v-1M7 2h1a4 4 0 0 1 4 4v1"/></symbol>
+      <symbol id="i-type" viewBox="0 0 24 24"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></symbol>
+      <symbol id="i-play-s" viewBox="0 0 24 24"><path d="M7 4.5v15l12.5-7.5z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-pause-s" viewBox="0 0 24 24"><path d="M6.5 4.5h4v15h-4zM13.5 4.5h4v15h-4z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-stop-s" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-prev-s" viewBox="0 0 24 24"><path d="M11.5 6 4.5 12l7 6zM19.5 6l-7 6 7 6z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-next-s" viewBox="0 0 24 24"><path d="M12.5 6l7 6-7 6zM4.5 6l7 6-7 6z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-pprev-s" viewBox="0 0 24 24"><path d="M5 5h2.5v14H5zM19 5.5 9 12l10 6.5z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-pnext-s" viewBox="0 0 24 24"><path d="M16.5 5H19v14h-2.5zM5 5.5 15 12 5 18.5z" fill="currentColor" stroke="none"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app">
+    <!-- ───────────────────────── Left column ───────────────────────── -->
+    <aside class="side">
+      <div class="brand">
+        <img src="icon.png" alt="" width="20" height="20">
+        <span>Speak All</span>
+        <button id="path" class="path" title="Where the voice runs · click to toggle local-only">…</button>
+      </div>
+
+      <div class="search">
+        <svg class="i"><use href="#i-search"/></svg>
+        <input id="search" placeholder="Search…" aria-label="Search settings" autocomplete="off" spellcheck="false">
+        <button id="searchclear" class="iconbtn" aria-label="Clear search" hidden><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <p id="searchhint" class="searchhint" hidden>Press Enter to jump</p>
+
+      <nav id="nav" class="nav" aria-label="Sections"></nav>
+      <p id="nomatch" class="nomatch" hidden>No matching settings.</p>
+
+      <div class="mini" aria-label="Mini player">
+        <button id="minititle" class="mini-title" title="Open Now Playing">
+          <span id="ministate" class="dot"></span><span id="minitext">Idle</span>
+        </button>
+        <button id="miniplay" class="mini-btn" aria-label="Play or pause"><svg class="s"><use href="#i-play-s"/></svg></button>
+        <button class="mini-btn" data-cmd='{"cmd":"stop"}' aria-label="Stop"><svg class="s"><use href="#i-stop-s"/></svg></button>
+      </div>
+    </aside>
+
+    <!-- ───────────────────────── Content ───────────────────────── -->
+    <main class="content">
+      <header class="head">
+        <h2 id="pagetitle">Now Playing</h2>
+        <p id="pagedesc"></p>
+      </header>
+
+      <div class="body" id="body">
+        <!-- Now Playing -->
+        <div class="page" data-page="now">
+          <section class="sec">
+            <div class="card now">
+              <div class="now-top">
+                <span id="state" class="chip">idle</span>
+                <span id="title" class="now-title">Nothing playing</span>
+                <span id="pct" class="muted"></span>
+              </div>
+              <p id="sentence" class="sentence">Select text or click where to start in any window, then press <span class="hk" data-hk="read"><kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd></span>, or pick something under <a href="#" data-goto="read">Read</a>.</p>
+              <div class="progress"><div id="bar"></div></div>
+              <div class="now-meta"><span id="engine"></span><span id="pos"></span></div>
+              <div class="transport" role="group" aria-label="Playback">
+                <button class="tbtn" data-cmd='{"cmd":"seek_paragraph","paragraphs":-1}' title="Previous paragraph (Shift+←)" aria-label="Previous paragraph"><svg class="s"><use href="#i-pprev-s"/></svg></button>
+                <button class="tbtn" data-cmd='{"cmd":"seek","sentences":-1}' title="Previous sentence (←)" aria-label="Previous sentence"><svg class="s"><use href="#i-prev-s"/></svg></button>
+                <button id="play" class="tbtn main" title="Play / pause (Space)" aria-label="Play or pause"><svg class="s"><use href="#i-play-s"/></svg></button>
+                <button class="tbtn" data-cmd='{"cmd":"seek","sentences":1}' title="Next sentence (→)" aria-label="Next sentence"><svg class="s"><use href="#i-next-s"/></svg></button>
+                <button class="tbtn" data-cmd='{"cmd":"seek_paragraph","paragraphs":1}' title="Next paragraph (Shift+→)" aria-label="Next paragraph"><svg class="s"><use href="#i-pnext-s"/></svg></button>
+                <button class="tbtn" data-cmd='{"cmd":"stop"}' title="Stop (Esc)" aria-label="Stop"><svg class="s"><use href="#i-stop-s"/></svg></button>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="speed">
+            <div class="sec-head"><svg class="i acc"><use href="#i-now"/></svg><div><h3>Playback</h3><p>Applies immediately from the current sentence</p></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Speed<small>0.5× – 3×</small></div>
+                <div class="ctl"><input id="rate" type="range" min="0.5" max="3" step="0.05"><output id="rateval" class="val">1.00×</output>
+                  <button id="ratereset" class="sbtn ghost">1×</button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Volume</div>
+                <div class="ctl"><input id="volume" type="range" min="0.1" max="1.5" step="0.05"><output id="volval" class="val"></output></div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Read -->
+        <div class="page" data-page="read" hidden>
+          <section class="sec" data-key="capture">
+            <div class="sec-head"><svg class="i acc"><use href="#i-select"/></svg><div><h3>From any window</h3><p>Works in browsers, editors, documents and terminals</p></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Selected text<small><span class="hk" data-hk="read"><kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd></span> · press again to pause</small></div>
+                <div class="ctl"><button id="selection" class="sbtn primary">Read selection</button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">From the cursor<small><span class="hk" data-hk="read-cursor"><kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd></span> · to the end of the text</small></div>
+                <div class="ctl"><button id="cursor" class="sbtn ghost">Read from cursor</button></div>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="documents">
+            <div class="sec-head"><svg class="i acc"><use href="#i-file"/></svg><div><h3>Documents &amp; web pages</h3><p>PDF, EPUB, MOBI/AZW3, Markdown, TXT, HTML · resumes where you stopped</p></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">File<small>or drop it anywhere on this window</small></div>
+                <div class="ctl"><button id="openfile" class="sbtn primary">Open file…</button>
+                  <label class="inline-check"><input id="fromstart" type="checkbox"> From start</label></div>
+              </div>
+              <form id="urlform" class="row">
+                <div class="lbl">Web page<small>article text is extracted</small></div>
+                <div class="ctl grow"><input id="url" type="url" placeholder="https://…" aria-label="Web page address" autocomplete="off"><button type="submit" class="sbtn ghost">Read</button></div>
+              </form>
+            </div>
+          </section>
+          <section class="sec" data-key="text">
+            <div class="sec-head"><svg class="i acc"><use href="#i-type"/></svg><div><h3>Text</h3><p>Type or paste · Ctrl+Enter to speak</p></div></div>
+            <div class="card compose">
+              <textarea id="text" rows="4" placeholder="Type or paste text to read aloud…" aria-label="Text to read"></textarea>
+              <div class="compose-bar"><span id="charcount" class="muted"></span><button id="say" class="sbtn primary">Speak</button></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Voice -->
+        <div class="page" data-page="voice" hidden>
+          <section class="sec" data-key="online-voice">
+            <div class="sec-head"><svg class="i acc"><use href="#i-globe"/></svg><div><h3>Online voice</h3><p>Microsoft Edge neural voices · best quality</p></div>
+              <div class="sec-actions"><button id="preview" class="sbtn ghost">▶ Preview</button></div></div>
+            <div class="card" id="onlinecard">
+              <p id="onlineoff" class="banner" hidden>Online voices are off, so the offline voice is used. <a href="#" data-goto="privacy">Privacy settings</a></p>
+              <div class="row wide">
+                <div class="lbl">Voice<small>✦ multilingual</small></div>
+                <div class="ctl grow"><select id="lang" aria-label="Language" class="narrow"></select><select id="voice" aria-label="Voice"></select></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Detect language<small>switch voice per paragraph</small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="autolang" aria-checked="false" aria-label="Detect language"></button></div>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="offline-voice">
+            <div class="sec-head"><svg class="i acc"><use href="#i-voice"/></svg><div><h3>Offline voice</h3><p>Runs on this computer · used for private text and when online voices are off or fail</p></div>
+              <div class="sec-actions"><button id="offpreview" class="sbtn ghost">▶ Preview</button></div></div>
+            <div class="card providers" id="providers" role="radiogroup" aria-label="Offline voice">
+              <div class="prov" data-engine="kokoro" role="radio" tabindex="0">
+                <span class="radio"></span>
+                <div class="prov-text"><b>Kokoro</b><small>Most natural · 9 languages · ~120 MB</small></div>
+                <span class="prov-status"></span>
+                <div class="prov-voice">
+                  <select id="localvoice" aria-label="Kokoro voice">
+                    <option value="af_heart">Heart · US · female</option>
+                    <option value="af_bella">Bella · US · female</option>
+                    <option value="af_nicole">Nicole · US · female</option>
+                    <option value="am_michael">Michael · US · male</option>
+                    <option value="am_fenrir">Fenrir · US · male</option>
+                    <option value="am_adam">Adam · US · male</option>
+                    <option value="bf_emma">Emma · UK · female</option>
+                    <option value="bm_george">George · UK · male</option>
+                    <option value="bm_fable">Fable · UK · male</option>
+                  </select>
+                </div>
+              </div>
+              <div class="prov" data-engine="piper" role="radio" tabindex="0">
+                <span class="radio"></span>
+                <div class="prov-text"><b>Piper</b><small>Fastest · lighter on the CPU · ~60 MB</small></div>
+                <span class="prov-status"></span>
+                <div class="prov-voice">
+                  <select id="pipervoice" aria-label="Piper voice">
+                    <option value="en_US-ljspeech-medium">LJSpeech · US · female · standard</option>
+                    <option value="en_US-ljspeech-high">LJSpeech · US · female · high quality (~110 MB)</option>
+                  </select>
+                  <button id="piperinstall" class="sbtn primary" hidden>Download</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Privacy -->
+        <div class="page" data-page="privacy" hidden>
+          <section class="sec" data-key="online">
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Use online voices<small>Microsoft Edge · Google for other languages</small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="consent" aria-checked="false" aria-label="Use online voices"></button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Local only for now<small>pause online voices · <span class="hk" data-hk="local-only"><kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd></span></small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="localonly" aria-checked="false" aria-label="Local only"></button></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Terminal text online<small>off keeps terminal output on this computer</small></div>
+                <div class="ctl"><button class="toggle" role="switch" id="terminal" aria-checked="false" aria-label="Terminal text online"></button></div>
+              </div>
+            </div>
+          </section>
+          <details class="sec more" data-key="leaves">
+            <summary>What leaves this computer</summary>
+            <div class="card list">
+              <p><b>Online voices on:</b> only the text being read is sent to Microsoft (and to Google for languages without an offline voice), to create the audio.</p>
+              <p><b>Always offline:</b> text that looks like passwords, tokens or keys; private browser windows; password managers and apps on the deny-list.</p>
+              <p><b>Stays local:</b> settings, reading positions and the audio cache (<code>~/.cache/speak-all</code>).</p>
+            </div>
+          </details>
+        </div>
+
+        <!-- General -->
+        <div class="page" data-page="shortcuts" hidden>
+          <section class="sec" data-key="global-keys">
+            <div class="sec-head"><svg class="i acc"><use href="#i-keys"/></svg><div><h3>Global shortcuts</h3><p>Work in any app. Click a shortcut to change it</p></div>
+              <div class="sec-actions"><button id="hotkeys" class="sbtn ghost" title="Register the shortcuts with the desktop again">Re-register</button><button id="hkresetall" class="sbtn ghost">Reset all</button></div></div>
+            <div class="card keys"><div id="hklist" class="hk-list"><div class="muted">Loading shortcuts…</div></div></div>
+            <pre id="hotkeysout" class="out" hidden></pre>
+          </section>
+          <section class="sec" data-key="cursor-tips">
+            <div class="sec-head"><svg class="i acc"><use href="#i-cursor"/></svg><div><h3>Reading from the cursor</h3><p>Click where reading should start. In a terminal, select the first word instead</p></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Browsers and Electron apps<small>On by default: Speak All turns on accessibility so Obsidian, VS Code, Chrome… share their text. Restart those apps once after installing</small></div>
+                <div class="ctl"><button id="a11yon" class="sbtn ghost" title="Turn accessibility on again and add apps installed since">Apply again</button></div>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="window-keys">
+            <div class="sec-head"><svg class="i acc"><use href="#i-keys"/></svg><div><h3>In this window</h3></div></div>
+            <div class="card keys">
+              <div><span>Play / pause</span><span><kbd>Space</kbd></span></div>
+              <div><span>Stop</span><span><kbd>Esc</kbd></span></div>
+              <div><span>Previous / next sentence</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+              <div><span>Previous / next paragraph</span><span><kbd>Shift</kbd><span class="plus">+</span><kbd>←</kbd> <kbd>→</kbd></span></div>
+              <div><span>Slower / faster</span><span><kbd>−</kbd> <kbd>+</kbd></span></div>
+              <div><span>Search settings</span><span><kbd>Ctrl</kbd><span class="plus">+</span><kbd>K</kbd></span></div>
+            </div>
+          </section>
+        </div>
+        <div class="page" data-page="general" hidden>
+          <section class="sec" data-key="theme">
+            <div class="sec-head"><svg class="i acc"><use href="#i-appearance"/></svg><div><h3>Appearance</h3></div></div>
+            <div class="card">
+              <div class="row">
+                <div class="lbl">Theme</div>
+                <div class="ctl"><div class="seg" id="theme" role="radiogroup">
+                  <button data-v="system" role="radio">System</button><button data-v="light" role="radio">Light</button><button data-v="sepia" role="radio">Sepia</button><button data-v="grey" role="radio">Grey</button><button data-v="dark" role="radio">Dark</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Reading text size</div>
+                <div class="ctl"><div class="seg" id="textsize" role="radiogroup">
+                  <button data-v="s" role="radio">S</button><button data-v="m" role="radio">M</button><button data-v="l" role="radio">L</button><button data-v="xl" role="radio">XL</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Highlight spoken word</div>
+                <div class="ctl"><button class="toggle" role="switch" id="wordhl" aria-checked="true" aria-label="Highlight spoken word"></button></div>
+              </div>
+            </div>
+          </section>
+          <section class="sec" data-key="diagnostics">
+            <div class="sec-head"><svg class="i acc"><use href="#i-system"/></svg><div><h3>Diagnostics</h3></div>
+              <div class="sec-actions"><button id="doctor" class="sbtn ghost">Run check</button></div></div>
+            <div class="card">
+              <div class="row"><div class="lbl">Online services</div><div class="ctl" id="breakers"><span class="muted">—</span></div></div>
+              <div class="row"><div class="lbl">Log file</div><div class="ctl"><code>~/.cache/speak-all/daemon.log</code></div></div>
+            </div>
+            <pre id="doctorout" class="out" hidden></pre>
+          </section>
+          <details class="sec more" data-key="licences">
+            <summary>About Speak All <span id="version" class="muted"></span></summary>
+            <div class="card list">
+              <p><b>Speak All</b> reads any text on your desktop aloud. GPL-3.0-or-later; Edge token code ported from edge-tts (LGPL-3.0).</p>
+              <p><b>Kokoro-82M</b>: Apache-2.0. <b>Piper</b>: GPL-3.0, with the public-domain LJSpeech voice.</p>
+              <p><b>Microsoft Edge</b> and <b>Google Translate</b> voices are free, unofficial and proprietary services, used only with your consent. They may change or stop working at any time.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div id="toast" class="toast" role="status" hidden>
+        <svg class="i" id="toasticon"><use href="#i-check"/></svg><span id="toasttext"></span>
+        <button id="toastclose" class="iconbtn" aria-label="Dismiss notification"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+    </main>
+  </div>
+  <div id="drop" class="drop" hidden>Drop to read</div>
+  <script src="app.js"></script>
+</body>
+</html>

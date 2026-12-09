@@ -8,9 +8,19 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    Say { text: String, profile: Option<Profile>, lang: Option<String> },
+    Say {
+        text: String,
+        profile: Option<Profile>,
+        lang: Option<String>,
+        /// Force the offline voice (e.g. previewing it).
+        #[serde(default)]
+        local: bool,
+    },
     ReadSelection,
     ReadCursor,
+    /// Read the selection if there is a new one, otherwise from the cursor; pressed again
+    /// while reading, pause/resume.
+    Read,
     Open { target: String, from_start: bool },
     Pause,
     Resume,
@@ -28,6 +38,10 @@ pub enum Request {
     /// "on" | "off" | "toggle"
     LocalOnly { mode: String },
     Reload,
+    /// Current configuration as JSON.
+    GetConfig,
+    /// Deep-merge a JSON patch into the configuration, validate, save and apply.
+    Configure { patch: serde_json::Value },
     Shutdown,
 }
 
@@ -53,6 +67,10 @@ impl Response {
 }
 
 pub fn socket_path() -> PathBuf {
+    // Override for tests and multiple instances.
+    if let Some(p) = std::env::var_os("SPEAK_ALL_SOCKET") {
+        return PathBuf::from(p);
+    }
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) => PathBuf::from(d).join("speak-all.sock"),
         None => std::env::temp_dir().join(format!("speak-all-{}.sock", whoami())),

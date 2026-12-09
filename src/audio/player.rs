@@ -183,29 +183,6 @@ pub fn spawn(mut rx: mpsc::Receiver<PlayItem>, shared: Arc<Shared>) -> std::thre
                             i = end;
                         }
                     }
-                    Speech::External { text, lang } => {
-                        {
-                            let mut p = shared.progress.lock().unwrap();
-                            p.chunk = Some(item.chunk);
-                            p.doc_offset = item.doc_offset;
-                            p.words.clear();
-                            p.engine = Some(EngineId::System);
-                        }
-                        let child = Command::new("spd-say").args(["-w", "-l", &lang, "--", &text]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-                        if let Ok(mut c) = child {
-                            loop {
-                                if shared.stop.load(Ordering::SeqCst) {
-                                    let _ = c.kill();
-                                    let _ = Command::new("spd-say").arg("-C").status();
-                                    break 'items;
-                                }
-                                if let Ok(Some(_)) = c.try_wait() {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                        }
-                    }
                 }
             }
             // Let queued audio finish unless stopped.

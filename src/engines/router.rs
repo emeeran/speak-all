@@ -1,10 +1,11 @@
 //! Router (PRD §8.4, §8.7): picks an engine per chunk from the configured chain, with
-//! circuit breakers, privacy routing and voice pairing. Never silent: the last tier is
-//! speech-dispatcher.
+//! circuit breakers, privacy routing and voice pairing. The last tier is the offline
+//! neural voices (Kokoro, Piper); if none is installed the error is reported, not spoken
+//! by a robotic voice.
 
 use super::edge::EdgeEngine;
 use super::gtts::GttsEngine;
-use super::kokoro::{kokoro_lang, system_available, KokoroEngine};
+use super::kokoro::{KokoroEngine, PiperEngine};
 use super::{EngineError, EngineId, Speech};
 use crate::cache::AudioCache;
 use crate::config::Config;
@@ -44,6 +45,7 @@ pub struct Router {
     pub edge: EdgeEngine,
     pub gtts: GttsEngine,
     pub kokoro: KokoroEngine,
+    pub piper: PiperEngine,
     pub cache: AudioCache,
     breakers: Mutex<HashMap<&'static str, BreakerState>>,
 }
@@ -55,6 +57,7 @@ impl Router {
             edge: EdgeEngine::new(&c.edge),
             gtts: GttsEngine::new(&c.gtts.tld, c.gtts.min_interval_ms),
             kokoro: KokoroEngine::new(&c.local),
+            piper: PiperEngine::new(&c.local),
             cache: AudioCache::new(c.cache.max_mb),
             breakers: Mutex::new(HashMap::new()),
             cfg,
@@ -121,12 +124,20 @@ impl Router {
         cfg.local.voice.clone()
     }
 
+    /// Load the preferred offline model ahead of need (PRD §8.13: remote health degraded).
+    pub async fn prewarm_local(&self, cfg: &Config) {
+        match cfg.local.engine.as_str() {
+            "piper" => self.piper.prewarm().await,
+            _ => self.kokoro.prewarm().await,
+        }
+    }
+
     pub async fn synthesize(&self, req: &ChunkRequest<'_>) -> Result<Synthesized, String> {
         let cfg = self.cfg.read().unwrap().clone();
         let third_party_ok = cfg.third_party_allowed() && cfg.privacy.consent_third_party && !req.local_only;
         let timeout = Duration::from_millis(if req.first { cfg.routing.first_audio_timeout_ms } else { cfg.routing.chunk_timeout_ms });
         let mut errors = Vec::new();
-        let local_covers = self.kokoro.installed() && kokoro_lang(req.lang).is_some();
+        let local_covers = self.kokoro.supports(req.lang) || self.piper.voice_for(&cfg.local, req.lang).is_some();
 
         for tier in &cfg.routing.chain {
             match tier.as_str() {
@@ -153,8 +164,7 @@ impl Router {
                             self.record(EngineId::Edge, Err(&e), cfg.edge.breaker_minutes);
                             errors.push(format!("edge: {e}"));
                             // Remote health degraded: load the local model now (PRD §8.13).
-                            let k = &self.kokoro;
-                            k.prewarm().await;
+                            self.prewarm_local(&cfg).await;
                         }
                     }
                 }
@@ -184,23 +194,36 @@ impl Router {
                     }
                 }
                 "local" => {
-                    if cfg.local.engine == "kokoro" && kokoro_lang(req.lang).is_some() && self.kokoro.installed() {
-                        let voice = Self::local_voice(&cfg, req.lang);
-                        let speed = req.rate.clamp(0.8, 1.3);
-                        match self.kokoro.synthesize(req.text, &voice, req.lang, speed).await {
-                            Ok(sp) => return Ok(Synthesized { speech: sp, engine: EngineId::Kokoro, voice, stretch: req.rate / speed }),
-                            Err(e) => errors.push(format!("kokoro: {e}")),
+                    // Preferred offline provider first, then the others that are installed.
+                    let mut order = vec![cfg.local.engine.as_str()];
+                    order.extend(["kokoro", "piper"].into_iter().filter(|e| *e != cfg.local.engine));
+                    for engine in order {
+                        match engine {
+                            "kokoro" if self.kokoro.supports(req.lang) => {
+                                let voice = Self::local_voice(&cfg, req.lang);
+                                let speed = req.rate.clamp(0.8, 1.3);
+                                match self.kokoro.synthesize(req.text, &voice, req.lang, speed).await {
+                                    Ok(sp) => return Ok(Synthesized { speech: sp, engine: EngineId::Kokoro, voice, stretch: req.rate / speed }),
+                                    Err(e) => errors.push(format!("kokoro: {e}")),
+                                }
+                            }
+                            "piper" => {
+                                if let Some(voice) = self.piper.voice_for(&cfg.local, req.lang) {
+                                    let speed = req.rate.clamp(0.8, 1.5);
+                                    match self.piper.synthesize(req.text, &voice, req.lang, speed).await {
+                                        Ok(sp) => return Ok(Synthesized { speech: sp, engine: EngineId::Piper, voice, stretch: req.rate / speed }),
+                                        Err(e) => errors.push(format!("piper: {e}")),
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    if system_available() {
-                        return Ok(Synthesized {
-                            speech: Speech::External { text: req.text.to_string(), lang: req.lang.to_string() },
-                            engine: EngineId::System,
-                            voice: "speech-dispatcher".into(),
-                            stretch: 1.0,
-                        });
+                    if self.kokoro.installed() || self.piper.installed() {
+                        errors.push(format!("local: no offline voice for language '{}'", req.lang));
+                    } else {
+                        errors.push("local: no offline voice installed (install Kokoro or Piper)".into());
                     }
-                    errors.push("local: no local voice installed".into());
                 }
                 _ => {}
             }

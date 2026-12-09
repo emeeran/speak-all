@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "gui/src-tauri"]
+resolver = "2"
+
 [package]
 name = "speak-all"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Read any text on your desktop aloud: selection, cursor-to-end, documents and web pages"
 license = "GPL-3.0-or-later"

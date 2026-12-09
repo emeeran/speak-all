@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main window and the pop-up Speak menu: core APIs, file-open dialog, drag and drop",
+  "windows": [
+    "main",
+    "menu"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-minimize",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-focus",
+    "dialog:allow-open",
+    "dialog:allow-confirm",
+    "core:window:allow-close",
+    "core:window:allow-hide"
+  ]
+}

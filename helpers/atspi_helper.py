@@ -74,6 +74,19 @@ def active_window():
     return None, None
 
 
+def is_webkit_app(app):
+    """WebKitGTK apps (Tauri apps such as LifeLogr, GNOME Web, Evolution...). WebKitGTK 2.52's
+    page process aborts when its accessibility tree is walked, blanking the app, so their
+    pages must not be queried at all. Checked from /proc, without asking the app anything."""
+    try:
+        pid = app.get_process_id()
+        with open(f"/proc/{pid}/maps") as f:
+            maps = f.read()
+    except Exception:
+        return False
+    return "libwebkit2gtk-" in maps or "libwebkitgtk-" in maps
+
+
 def walk(root):
     """Depth-first, document order, bounded."""
     stack = [root]
@@ -93,13 +106,21 @@ def find_focused(win):
     return None
 
 
-def full_text(o, depth=0):
-    """Text of an object with embedded objects (links etc.) replaced by their own text."""
+# Roles that flow inside a line of text; everything else is a block and gets its own line,
+# so "News" + "Account" read as two words, not "NewsAccount".
+INLINE = {"link", "static", "text", "image", "label", "emphasis", "strong", "superscript", "subscript",
+          "mark", "code", "content insertion", "content deletion", "math", "abbreviation", "time"}
+
+
+def full_text(o, depth=0, end=None):
+    """Text of an object with embedded objects (links etc.) replaced by their own text.
+    With `end`, only the raw range [0, end) is expanded (used to map a caret offset)."""
     t = text_iface(o)
     if t is None or depth > 30:
         return ""
     try:
-        s = Atspi.Text.get_text(o, 0, Atspi.Text.get_character_count(o))
+        n = Atspi.Text.get_character_count(o)
+        s = Atspi.Text.get_text(o, 0, n if end is None else min(end, n))
     except Exception:
         return ""
     if OBJ not in s:
@@ -109,11 +130,45 @@ def full_text(o, depth=0):
     for ch in s:
         if ch == OBJ:
             if k < len(kids):
-                res.append(full_text(kids[k], depth + 1))
+                inner = full_text(kids[k], depth + 1)
+                kr = role(kids[k])
+                if kr not in INLINE:
+                    inner = "\n" + inner + "\n"
+                elif kr == "link" and res and res[-1][-1:].isalnum() and inner[:1].isalnum():
+                    inner = " " + inner  # adjacent links in a menu: "About Us" "Contact"
+                res.append(inner)
             k += 1
         else:
             res.append(ch)
     return "".join(res)
+
+
+def caret_of(o):
+    try:
+        return Atspi.Text.get_caret_offset(o)
+    except Exception:
+        return -1
+
+
+def descend_to_caret(o):
+    """Browsers report the caret on a container as the offset of the embedded child that holds
+    it. Follow that chain down to the node the user actually clicked in."""
+    for _ in range(60):
+        c = caret_of(o)
+        if c < 0:
+            break
+        try:
+            raw = Atspi.Text.get_text(o, 0, c + 1)
+        except Exception:
+            break
+        if len(raw) <= c or raw[c] != OBJ:
+            break
+        kids = children(o)
+        i = raw[:c].count(OBJ)
+        if i >= len(kids) or text_iface(kids[i]) is None:
+            break
+        o = kids[i]
+    return o
 
 
 def selection_in(o):
@@ -148,6 +203,9 @@ def cmd_selection():
     app, win = active_window()
     if win is None:
         out(error="no active window")
+    if is_webkit_app(app):
+        # Not "no selection": the caller falls back to the PRIMARY selection.
+        out(ok=False, app=app_name(app), role="", error="webkit-app")
     focused = find_focused(win)
     if focused is not None:
         s = selection_in(focused)
@@ -158,40 +216,79 @@ def cmd_selection():
         s = selection_in(o)
         if s.strip():
             out(ok=True, app=app_name(app), role=role(o), text=s)
-    out(ok=False, app=app_name(app), role=role(focused) if focused else "", error="no selection")
+    # "no selection" is definite only when AT-SPI can see into the app: some element in it
+    # has focus. A WebKit/Electron page whose content isn't exposed shows only the window
+    # frame, and then the PRIMARY selection is the only way to see what is selected.
+    # A focused placeholder with no text and no children (WebKitGTK's view when the page
+    # isn't exposed) doesn't count: it can't show a selection either.
+    if focused is None or (text_iface(focused) is None and not children(focused)):
+        out(ok=False, app=app_name(app), role=role(focused) if focused is not None else "", error="a11y-disabled")
+    out(ok=False, app=app_name(app), role=role(focused), error="no selection")
+
+
+def a11y_enabled():
+    """org.a11y.Status.IsEnabled: Chromium, Electron and Firefox expose text only when it is on."""
+    try:
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        v = bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", ("org.a11y.Status", "IsEnabled")), None, 0, 1000, None)
+        return bool(v.unpack()[0])
+    except Exception:
+        return True
 
 
 def cmd_cursor():
     app, win = active_window()
     if win is None:
         out(error="no active window")
+    if is_webkit_app(app):
+        out(app=app_name(app), error="page-hidden")
     focused = find_focused(win)
     if focused is None or text_iface(focused) is None:
-        out(app=app_name(app), error="no focused text")
-    try:
-        caret = Atspi.Text.get_caret_offset(focused)
-        count = Atspi.Text.get_character_count(focused)
-    except Exception as e:
-        out(app=app_name(app), error=str(e))
-    if caret < 0:
-        caret = 0
-    whole = full_text(focused)
-    # Map caret (in raw offsets) onto the expanded text by expanding the prefix the same way.
-    try:
-        raw_prefix = Atspi.Text.get_text(focused, 0, caret)
-    except Exception:
-        raw_prefix = ""
-    prefix_objs = raw_prefix.count(OBJ)
-    kids = children(focused)
-    expanded_prefix_len = len(raw_prefix) - prefix_objs + sum(len(full_text(k)) for k in kids[:prefix_objs])
-    parts = [whole[expanded_prefix_len:]]
-    total = len(parts[0])
+        # A window with (almost) no accessible content: accessibility is off for this app
+        # (Electron apps need --force-renderer-accessibility).
+        empty = sum(1 for _ in zip(range(6), walk(win))) < 6
+        if not empty and a11y_enabled() and focused is not None and not children(focused):
+            # A web view whose page isn't exposed (WebKitGTK apps such as Tauri apps).
+            out(app=app_name(app), role=role(focused), error="page-hidden")
+        out(app=app_name(app), error="a11y-disabled" if empty or not a11y_enabled() else "no-focused-text")
     r = role(focused)
+    node = descend_to_caret(focused)
+    caret = max(caret_of(node), 0)
+    # A selection is an explicit start point: read from its start. Terminals need one,
+    # because their caret always sits at the prompt (PRD C-2: "selection anchor").
+    anchored = False
+    for o in (node, focused) if node is not focused else (focused,):
+        try:
+            if Atspi.Text.get_n_selections(o) > 0:
+                sel = Atspi.Text.get_selection(o, 0)
+                if sel.end_offset > sel.start_offset:
+                    node, caret, anchored = o, sel.start_offset, True
+                    break
+        except Exception:
+            pass
+    if r == "terminal" and not anchored:
+        out(app=app_name(app), role=r, error="terminal-needs-selection")
+    whole = full_text(node)
+    parts = [whole[len(full_text(node, end=caret)):]]
+    total = len(parts[0])
+    title = ""
+    try:
+        title = win.get_name() or ""
+    except Exception:
+        pass
     if r == "terminal":
-        out(ok=bool(parts[0].strip()), app=app_name(app), role=r, text=parts[0])
-    # Continue with following content in document order (PRD C-1).
-    node = focused
-    while total < MAX_CHARS:
+        out(ok=bool(parts[0].strip()), app=app_name(app), role=r, text=parts[0], title=title)
+    # In an editable text box (an editor, Obsidian's note, a form field) the end of the text
+    # is the end of the box, not the side panels and status bar that follow it.
+    fst = states(focused)
+    boundary = focused if fst is not None and fst.contains(S.EDITABLE) else None
+    if boundary is not None:
+        node = boundary
+    # Continue with following content in document order (PRD C-1), up to the document root.
+    while boundary is None and total < MAX_CHARS and not role(node).startswith("document"):
         try:
             parent = node.get_parent()
         except Exception:
@@ -203,26 +300,29 @@ def cmd_cursor():
             idx = node.get_index_in_parent()
         except Exception:
             idx = -1
-        for s in sibs[idx + 1 :] if idx >= 0 else []:
-            t = full_text(s) if text_iface(s) is not None else "\n".join(
-                full_text(o) for o in walk(s) if text_iface(o) is not None and text_iface(o.get_parent()) is None
+        for sib in sibs[idx + 1 :] if idx >= 0 else []:
+            t = full_text(sib) if text_iface(sib) is not None else "\n".join(
+                full_text(o) for o in walk(sib) if text_iface(o) is not None and text_iface(o.get_parent()) is None
             )
             if t.strip():
-                parts.append(t)
+                parts.append(t if role(sib) in INLINE else "\n" + t)
                 total += len(t)
                 if total >= MAX_CHARS:
                     break
-        if role(parent).startswith("document"):
-            break
         node = parent
-    text = "\n\n".join(p.strip("\n") for p in parts if p.strip())
-    out(ok=bool(text.strip()), app=app_name(app), role=r, text=text[:MAX_CHARS])
+    text = "".join(parts)
+    text = "\n".join(line.strip() for line in text.splitlines())
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    out(ok=bool(text.strip()), app=app_name(app), role=r, text=text.strip()[:MAX_CHARS], title=title)
 
 
 def cmd_focus():
     app, win = active_window()
     if win is None:
         out(error="no active window")
+    if is_webkit_app(app):
+        out(ok=True, app=app_name(app), role="")
     f = find_focused(win)
     out(ok=True, app=app_name(app), role=role(f) if f else "")
 

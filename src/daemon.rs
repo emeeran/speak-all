@@ -238,7 +238,6 @@ impl Daemon {
                                 pcm.extend(audio::silence(if para_end { 450 } else { 160 }));
                                 Speech::Pcm { samples: pcm, words }
                             }
-                            other => other,
                         };
                         let item = player::PlayItem { chunk: i, doc_offset: a, speech, engine: s.engine, voice: s.voice };
                         if tx.send(item).await.is_err() {
@@ -304,8 +303,13 @@ impl Daemon {
             "local_only": cfg.privacy.local_only,
             "profile": cfg.routing.profile,
             "consent_third_party": cfg.privacy.consent_third_party,
-            "local_voice_installed": self.router.kokoro.installed(),
-            "local_voice_loaded": self.router.kokoro.loaded().await,
+            "local_voice_installed": self.router.kokoro.installed() || self.router.piper.installed(),
+            "local_voice_loaded": self.router.kokoro.loaded() || self.router.piper.loaded(),
+            "offline": {
+                "engine": cfg.local.engine,
+                "kokoro": {"installed": self.router.kokoro.installed(), "loaded": self.router.kokoro.loaded()},
+                "piper": {"installed": self.router.piper.installed(), "loaded": self.router.piper.loaded(), "voices": self.router.piper.voices()},
+            },
             "breakers": self.router.breaker_report(),
         });
         let Some(s) = g.as_ref() else {
@@ -373,13 +377,54 @@ impl Daemon {
         Response::ok(format!("Speed {rate:.2}×"))
     }
 
+    async fn read_selection(self: &Arc<Self>, c: capture::Captured, cfg: &Config) -> Response {
+        let same = {
+            let last = self.last_capture.lock().unwrap();
+            last.as_ref().map(|(t, at)| (t == &c.text, at.elapsed())).unwrap_or((false, Duration::ZERO))
+        };
+        if same.0 {
+            if let Some(paused) = self.toggle().await {
+                return Response::ok(if paused { "Paused" } else { "Resumed" });
+            }
+            if same.1 > Duration::from_secs(cfg.capture.stale_after_secs) {
+                *self.last_capture.lock().unwrap() = Some((c.text.clone(), Instant::now()));
+                notify("Selection unchanged", "Select new text, or press the shortcut again to re-read it.");
+                return Response::err("Selection unchanged since the last read");
+            }
+        }
+        *self.last_capture.lock().unwrap() = Some((c.text.clone(), Instant::now()));
+        let profile = c.profile();
+        let title = title_of(&c.text);
+        let prep = self.prepare(&c.text, profile, title, c.strategy.clone(), c.app.clone(), None, cfg.cache.cache_hotkey_reads);
+        self.start(prep, 0).await
+    }
+
+    async fn read_cursor(self: &Arc<Self>, cfg: &Config) -> Response {
+        let c = match capture::from_cursor(cfg).await {
+            Ok(c) => c,
+            Err(hint) => {
+                notify("Can't read from the cursor here", &hint);
+                return Response::err(hint);
+            }
+        };
+        let profile = c.profile();
+        let title = title_of(&c.text);
+        let prep = self.prepare(&c.text, profile, title, c.strategy.clone(), c.app.clone(), None, cfg.cache.cache_hotkey_reads);
+        self.start(prep, 0).await
+    }
+
     pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
+        // Command name only: never log the text being read.
+        tracing::debug!("request: {}", serde_json::to_value(&req).ok().and_then(|v| v["cmd"].as_str().map(String::from)).unwrap_or_default());
         match req {
-            Request::Say { text, profile, lang: _ } => {
+            Request::Say { text, profile, lang: _, local } => {
                 let profile = profile.unwrap_or_else(|| text::guess_profile(&text));
                 let cfg = self.cfg();
                 let title = title_of(&text);
-                let prep = self.prepare(&text, profile, title, "cli".into(), String::new(), None, cfg.cache.cache_hotkey_reads);
+                let mut prep = self.prepare(&text, profile, title, "cli".into(), String::new(), None, cfg.cache.cache_hotkey_reads);
+                if local {
+                    prep.local_reason = Some("offline voice requested".into());
+                }
                 self.start(prep, 0).await
             }
             Request::ReadSelection => {
@@ -388,36 +433,29 @@ impl Daemon {
                     notify("No selected text found", "Select some text, then press the shortcut again.");
                     return Response::err("No selected text found");
                 };
-                let same = {
-                    let last = self.last_capture.lock().unwrap();
-                    last.as_ref().map(|(t, at)| (t == &c.text, at.elapsed())).unwrap_or((false, Duration::ZERO))
-                };
-                if same.0 {
-                    if let Some(paused) = self.toggle().await {
-                        return Response::ok(if paused { "Paused" } else { "Resumed" });
-                    }
-                    if same.1 > Duration::from_secs(cfg.capture.stale_after_secs) {
-                        *self.last_capture.lock().unwrap() = Some((c.text.clone(), Instant::now()));
-                        notify("Selection unchanged", "Select new text, or press the shortcut again to re-read it.");
-                        return Response::err("Selection unchanged since the last read");
-                    }
-                }
-                *self.last_capture.lock().unwrap() = Some((c.text.clone(), Instant::now()));
-                let profile = c.profile();
-                let title = title_of(&c.text);
-                let prep = self.prepare(&c.text, profile, title, c.strategy.clone(), c.app.clone(), None, cfg.cache.cache_hotkey_reads);
-                self.start(prep, 0).await
+                self.read_selection(c, &cfg).await
             }
-            Request::ReadCursor => {
+            Request::ReadCursor => self.read_cursor(&self.cfg()).await,
+            Request::Read => {
                 let cfg = self.cfg();
-                let Some(c) = capture::from_cursor(&cfg).await else {
-                    notify("Can't read from the cursor here", "This app doesn't expose its text. Select the text and use Read Selection instead.");
-                    return Response::err("Could not get text from the cursor in this app");
-                };
-                let profile = c.profile();
-                let title = title_of(&c.text);
-                let prep = self.prepare(&c.text, profile, title, c.strategy.clone(), c.app.clone(), None, cfg.cache.cache_hotkey_reads);
-                self.start(prep, 0).await
+                let sel = capture::current_selection(&cfg).await;
+                let last = self.last_capture.lock().unwrap().as_ref().map(|(t, _)| t.clone());
+                match sel {
+                    // A new selection: read it.
+                    Some(c) if last.as_deref() != Some(c.text.as_str()) => self.read_selection(c, &cfg).await,
+                    // Nothing new selected while reading: pause/resume.
+                    _ if self.is_active().await => match self.toggle().await {
+                        Some(paused) => Response::ok(if paused { "Paused" } else { "Resumed" }),
+                        None => self.read_cursor(&cfg).await,
+                    },
+                    // The same text is still highlighted (AT-SPI sees it): read it again.
+                    Some(c) if c.strategy == "atspi" => {
+                        *self.last_capture.lock().unwrap() = None;
+                        self.read_selection(c, &cfg).await
+                    }
+                    // No selection, or only a leftover PRIMARY selection: from the cursor.
+                    _ => self.read_cursor(&cfg).await,
+                }
             }
             Request::Open { target, from_start } => {
                 let cfg = self.cfg();
@@ -514,6 +552,22 @@ impl Daemon {
                 }
                 Err(e) => Response::err(e.to_string()),
             },
+            Request::GetConfig => Response::ok("config").with(serde_json::to_value(self.cfg()).unwrap_or_default()),
+            Request::Configure { patch } => {
+                let mut v = serde_json::to_value(self.cfg()).unwrap_or_default();
+                crate::config::merge_json(&mut v, &patch);
+                match serde_json::from_value::<Config>(v) {
+                    Ok(c) => {
+                        if let Err(e) = c.save() {
+                            return Response::err(format!("could not save configuration: {e}"));
+                        }
+                        *self.rate.lock().unwrap() = c.voice.rate;
+                        *self.cfg.write().unwrap() = c.clone();
+                        Response::ok("Settings saved").with(serde_json::to_value(c).unwrap_or_default())
+                    }
+                    Err(e) => Response::err(format!("invalid setting: {e}")),
+                }
+            }
             Request::Shutdown => {
                 self.stop_session().await;
                 tokio::spawn(async {
@@ -534,7 +588,10 @@ pub async fn run() -> anyhow::Result<()> {
     let path = socket_path();
     if path.exists() {
         if tokio::net::UnixStream::connect(&path).await.is_ok() {
-            anyhow::bail!("daemon already running ({})", path.display());
+            // Another daemon already serves the socket: nothing to do. Exiting cleanly keeps
+            // systemd's Restart=on-failure from retrying every two seconds.
+            eprintln!("daemon already running ({})", path.display());
+            return Ok(());
         }
         std::fs::remove_file(&path)?;
     }
@@ -545,12 +602,29 @@ pub async fn run() -> anyhow::Result<()> {
     }
     tracing::info!("listening on {}", path.display());
 
+    // Browsers and Electron apps only share their text with accessibility on (and Electron
+    // only with --force-renderer-accessibility), so turn both on by default.
+    if daemon.cfg.read().map(|c| c.capture.accessibility).unwrap_or(true) {
+        tokio::task::spawn_blocking(|| {
+            let apps = crate::setup::ensure_accessibility();
+            tracing::info!("accessibility on; Electron launchers: {}", apps.join(", "));
+        });
+    }
+
+    // Files right-click "Read aloud with Speak All".
+    tokio::task::spawn_blocking(|| {
+        if let Some(kind) = crate::setup::ensure_files_menu() {
+            tracing::info!("Files right-click menu: {kind}");
+        }
+    });
+
     // Idle unload of the local model (PRD §9.3).
     let d = daemon.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             d.router.kokoro.unload_if_idle(idle).await;
+            d.router.piper.unload_if_idle(idle).await;
         }
     });
 

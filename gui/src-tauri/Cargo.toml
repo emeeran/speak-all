@@ -1,0 +1,15 @@
+[package]
+name = "speak-all-gui"
+version = "0.2.0"
+edition = "2021"
+description = "Speak All desktop window: read text, documents and web pages aloud"
+license = "GPL-3.0-or-later"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "process", "time"] }

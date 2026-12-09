@@ -69,6 +69,11 @@ A working core MVP exists (`cargo build --release`, 6.9 MB binary, ~12 MB daemon
 | M4-01 | partial | CLI `speak-all setup`: consent text, offline voice install, hotkeys |
 | M4-09 | partial | notify-send for synthesis failure, empty/stale selection, cursor unsupported, local-only |
 | M4-14 | partial | README only |
+| M4-11 | partial | .deb via Tauri bundler (scripts/build-deb.sh); no rpm/AUR/AppImage; Edge/gTTS not split into packages |
+| M4-10 | partial | path badge (☁/⌂) in the window and CLI status; no tray |
+| M4-02 | partial | Settings tab: consent, Edge voice browser with filter and preview, offline voice, volume, local-only, terminal |
+| M2-14 | done | .desktop MimeType + `speak-all-gui FILE`; drag and drop onto the window |
+| M2-01 | partial | Tauri v2 window (controller, not the reader view); IPC over the Unix socket |
 
 ---
 
@@ -208,7 +213,7 @@ A working core MVP exists (`cargo build --release`, 6.9 MB binary, ~12 MB daemon
 
 | ID | Task | Req | Pri | Est | Dep | AC |
 |---|---|---|---|---|---|---|
-| [ ] M2-01 | Tauri v2 shell: on-demand process, IPC to `speakd` over the Unix socket, exits on close | §9.2 | P0 | 2 | M0-11, M1-03 | Opening and closing leaves no resident process |
+| [~] M2-01 | Tauri v2 shell: on-demand process, IPC to `speakd` over the Unix socket, exits on close | §9.2 | P0 | 2 | M0-11, M1-03 | Opening and closing leaves no resident process |
 | [ ] M2-02 | Reader layout: sidebar (TOC/bookmarks/search), document view, transport bar (speed presets, voice picker, sleep timer, ☁/⌂ indicator) | §11.3 | P0 | 3 | M2-01 | Fully keyboard-operable |
 | [ ] M2-03 | PDF via pdf.js: text-layer extraction in reading order, column detection | D-1 | P0 | 3 | M2-01 | Two-column papers read in the correct order |
 | [~] M2-04 | PDF header/footer/page-number removal (repeated-text detection) and de-hyphenation | D-1 | P0 | 1.5 | M2-03 | 10 sample papers have no header or footer speech |
@@ -221,7 +226,7 @@ A working core MVP exists (`cargo build --release`, 6.9 MB binary, ~12 MB daemon
 | [~] M2-11 | Library DB (`library.sqlite`): content-hash keys, resume position, bookmarks | D-8, §9.5 | P1 | 2 | M2-01 | Moved or renamed files resume at the right sentence |
 | [~] M2-12 | Headless parsers for the CLI and export: pdfium or MuPDF, epub crate, mobi crate/libmobi, pulldown-cmark | §9.2 | P1 | 3 | M1-05 | `speak-all open book.epub --no-ui` reads aloud |
 | [ ] M2-13 | Typography settings (font, size, line height, width, themes, dyslexia fonts, line focus) | §10.4 | P1 | 1.5 | M2-02 | WCAG AA highlight contrast |
-| [ ] M2-14 | Drag-and-drop and file associations (`.desktop` MIME types) | story 5 | P0 | 0.5 | M2-01 | "Open with Speak All" appears in file managers |
+| [x] M2-14 | Drag-and-drop and file associations (`.desktop` MIME types) | story 5 | P0 | 0.5 | M2-01 | "Open with Speak All" appears in file managers |
 | [ ] M2-15 | "Open in Reader" offer for selections > 2,000 chars, with playback continuing | S-5 | P1 | 1 | M2-09 | Position carries over seamlessly |
 | [ ] M2-16 | Accessibility of the reader UI (roles, focus order, reduced motion) | §10.4 | P1 | 1 | M2-02 | Orca can navigate the reader |
 | [ ] M2-17 | Optional mini-player overlay (layer-shell or a small window) showing the current sentence | F-7 | P1 | 2 | M2-09 | Off by default. Never takes focus |
@@ -264,7 +269,7 @@ A working core MVP exists (`cargo build --release`, 6.9 MB binary, ~12 MB daemon
 | ID | Task | Req | Pri | Est | Dep | AC |
 |---|---|---|---|---|---|---|
 | [~] M4-01 | First-run flow: welcome → voice mode (Online/Private, with Microsoft/Google consent text) → background Kokoro download → hotkeys → a11y consent → extension/terminal setup → "try it" | §11.1, §8.8 | P0 | 3 | M1-36, M1-39 | Finishes in ≤ 60 s. No text is sent to Microsoft/Google before consent (test) |
-| [ ] M4-02 | Settings UI: routing profiles (Best quality / Private / Low latency / Local only), voice browser with previews, voice pairing | V-3, V-3b | P0 | 3 | M2-01 | Every config key is reachable in the UI |
+| [~] M4-02 | Settings UI: routing profiles (Best quality / Private / Low latency / Local only), voice browser with previews, voice pairing | V-3, V-3b | P0 | 3 | M2-01 | Every config key is reachable in the UI |
 | [ ] M4-03 | Voice manager: installed local voices, licenses, attributions (About → Voices) | V-1, §8.15 | P0 | 1.5 | M1-35 | Shows CC BY attributions (Kokoro ff_siwis, JA voices) |
 | [ ] M4-04 | Per-language and per-source default voices | V-2 | P1 | 1 | M1-37 | Terminal and book voices can differ |
 | [x] M4-05 | Pronunciation lexicon (TOML import/export), applied before all engines | N-8 | P1 | 1.5 | M1-22 | "kubectl → cube control" works on every engine |
@@ -272,8 +277,8 @@ A working core MVP exists (`cargo build --release`, 6.9 MB binary, ~12 MB daemon
 | [ ] M4-07 | Local forced aligner (CTC, ONNX ≤ 30 MB) for gTTS/no-timing audio | §8.9 | P1 | 3 | M1-33 | gTTS highlight drift ≤ 80 ms mean |
 | [ ] M4-08 | "Prepare for offline": background pre-synthesis of a document via Edge (polite pace), stored in the cache | §8.12 | P1 | 1.5 | M1-52 | A whole book plays offline afterwards |
 | [~] M4-09 | Error and edge-state notifications (§11.5 table) | §11.5 | P0 | 1 | M1-36 | Every row is covered by a test or a manual check |
-| [ ] M4-10 | Status indicator and optional switch cue (☁/⌂) in tray, reader, and mini-player | V-3e | P0 | 0.5 | M1-10 | Path is always visible |
-| [ ] M4-11 | Packaging: deb, rpm, AUR, AppImage. Edge and gTTS as separate optional packages (`speak-all-edge`, `speak-all-gtts`) | §8.4a, §9.2 | P0 | 3 | all M1 | Install and uninstall are clean on Ubuntu, Fedora, and Arch |
+| [~] M4-10 | Status indicator and optional switch cue (☁/⌂) in tray, reader, and mini-player | V-3e | P0 | 0.5 | M1-10 | Path is always visible |
+| [~] M4-11 | Packaging: deb, rpm, AUR, AppImage. Edge and gTTS as separate optional packages (`speak-all-edge`, `speak-all-gtts`) | §8.4a, §9.2 | P0 | 3 | all M1 | Install and uninstall are clean on Ubuntu, Fedora, and Arch |
 | [ ] M4-12 | Flatpak with documented permissions (a11y bus, `flatpak-spawn --host` for terminals) and a Flathub submission | §7.5 | P1 | 2 | M4-11 | Capture works inside Flatpak on GNOME and KDE |
 | [ ] M4-13 | Translations setup (Fluent + Weblate) | §10.5 | P2 | 1 | M4-02 | Strings extracted. Weblate project live |
 | [~] M4-14 | Documentation: user guide, per-app compatibility table, terminal setup, privacy page (what goes to Microsoft/Google), troubleshooting | §7.6, §10.3 | P0 | 2 | — | Published on GitHub Pages |

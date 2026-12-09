@@ -1,13 +1,15 @@
 //! Text capture chain (PRD §7): AT-SPI, terminal integrations, Wayland/X11 PRIMARY selection.
 //! Strategies are read-only and never touch the user's CLIPBOARD (PRD S-2).
 
-use crate::config::{data_dir, Config};
+use crate::config::Config;
 use crate::text::Profile;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+
+mod obsidian;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Captured {
@@ -46,14 +48,15 @@ struct HelperOut {
     role: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    error: String,
+    /// Title of the active window.
+    #[serde(default)]
+    title: String,
 }
 
 pub fn atspi_helper() -> PathBuf {
-    let installed = data_dir().join("helpers/atspi_helper.py");
-    if installed.exists() {
-        return installed;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("helpers/atspi_helper.py")
+    crate::config::resource_path("helpers/atspi_helper.py")
 }
 
 async fn run(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
@@ -168,25 +171,71 @@ pub async fn selection(cfg: &Config) -> Option<Captured> {
     None
 }
 
-/// Capture from the cursor to the end (PRD C-1, C-2).
-pub async fn from_cursor(cfg: &Config) -> Option<Captured> {
+/// The selection the user has right now, for the smart Read action. When AT-SPI can see the
+/// app and finds nothing selected, that's definite: a leftover PRIMARY selection is ignored.
+pub async fn current_selection(cfg: &Config) -> Option<Captured> {
+    let t = Duration::from_millis(cfg.capture.timeout_ms);
+    let a = atspi("selection", t).await;
+    if a.ok && !a.text.trim().is_empty() {
+        return Some(Captured { text: a.text, strategy: "atspi".into(), app: a.app, role: a.role });
+    }
+    if a.error == "no selection" {
+        return None;
+    }
+    selection(cfg).await
+}
+
+/// Capture from the cursor to the end (PRD C-1, C-2). On failure, returns a short
+/// explanation the user can act on.
+pub async fn from_cursor(cfg: &Config) -> Result<Captured, String> {
     let t = Duration::from_millis(cfg.capture.timeout_ms.max(3000));
     let a = atspi("cursor", t).await;
+    if a.ok && a.app.eq_ignore_ascii_case("obsidian") {
+        let (title, captured, code) = (a.title.clone(), a.text.clone(), cfg.text.code_blocks.clone());
+        let full = tokio::task::spawn_blocking(move || obsidian::extend(&title, &captured, &code)).await.ok().flatten();
+        if let Some(text) = full {
+            return Ok(Captured { text, strategy: "obsidian-note".into(), app: a.app, role: a.role });
+        }
+    }
     if a.ok && a.text.trim().len() > 20 {
-        return Some(Captured { text: a.text, strategy: "atspi-cursor".into(), app: a.app, role: a.role });
+        return Ok(Captured { text: a.text, strategy: "atspi-cursor".into(), app: a.app, role: a.role });
     }
     let app = a.app.to_lowercase();
     if cfg.terminal.use_tmux && kitty_target(cfg).is_none() {
         if let Some(s) = tmux_from_cursor(t).await.filter(|s| s.trim().len() > 0) {
-            return Some(Captured { text: s, strategy: "tmux-cursor".into(), app: a.app.clone(), role: "terminal".into() });
+            return Ok(Captured { text: s, strategy: "tmux-cursor".into(), app: a.app.clone(), role: "terminal".into() });
         }
     }
     if cfg.terminal.use_wezterm && (app.contains("wezterm") || app.is_empty()) {
         if let Some(s) = wezterm_from_cursor(t).await.filter(|s| s.trim().len() > 0) {
-            return Some(Captured { text: s, strategy: "wezterm-cursor".into(), app: "wezterm".into(), role: "terminal".into() });
+            return Ok(Captured { text: s, strategy: "wezterm-cursor".into(), app: "wezterm".into(), role: "terminal".into() });
         }
     }
-    None
+    Err(cursor_hint(cfg, &a))
+}
+
+fn cursor_hint(cfg: &Config, a: &HelperOut) -> String {
+    let key = |id: &str| {
+        let k = crate::hotkeys::action(id).map(|a| crate::hotkeys::pretty(&crate::hotkeys::current(cfg, a))).unwrap_or_default();
+        if k.is_empty() { String::new() } else { format!(" ({k})") }
+    };
+    match a.error.as_str() {
+        "terminal-needs-selection" => {
+            format!("A terminal's cursor is always at the prompt. Select (double-click) the word to start from, then use Read From Cursor{} again.", key("read-cursor"))
+        }
+        "a11y-disabled" => format!(
+            "{} isn't sharing its text because desktop accessibility is off. Run `speak-all setup-accessibility`, then restart the app.",
+            if a.app.is_empty() { "This app".to_string() } else { a.app.clone() }
+        ),
+        "page-hidden" => format!(
+            "{} doesn't share its page text with the desktop, so reading from the cursor can't work there. Select the text and use Read{} instead.",
+            if a.app.is_empty() { "This app".to_string() } else { a.app.clone() },
+            key("read")
+        ),
+        e if e.starts_with("atspi unavailable") => "AT-SPI isn't available. Install python3-gi and gir1.2-atspi-2.0.".into(),
+        _ if a.ok => "There is too little text after the cursor. Click where reading should start.".into(),
+        _ => format!("This app doesn't expose its text. Select the text and use Read Selection{} instead.", key("read-selection")),
+    }
 }
 
 /// Name of the focused application (for privacy deny-lists), best effort.

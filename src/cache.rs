@@ -44,7 +44,7 @@ impl AudioCache {
     }
 
     pub fn put(&self, key: &str, speech: &Speech) {
-        let Speech::Pcm { samples, words } = speech else { return };
+        let Speech::Pcm { samples, words } = speech;
         let p = self.path(key);
         if let Some(parent) = p.parent() {
             if std::fs::create_dir_all(parent).is_err() {
