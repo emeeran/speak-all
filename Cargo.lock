@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "speak-all"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "speak-all-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
  "tauri",

@@ -26,8 +26,8 @@ is reported instead.
 ### Desktop app (.deb)
 
 ```sh
-scripts/build-deb.sh                                   # → dist/speak-all_0.3.0_amd64.deb
-sudo apt install ./dist/speak-all_0.3.0_amd64.deb
+scripts/build-deb.sh                                   # → dist/speak-all_0.3.1_amd64.deb
+sudo apt install ./dist/speak-all_0.3.1_amd64.deb
 ```
 
 The package installs the **Speak All** window (`speak-all-gui`, in the app menu and in
@@ -79,7 +79,8 @@ Scripts). Linux has no way to add items to other apps' own right-click menus, so
   Shortcuts → **Choose button**) and press the button to use. It opens the Speak menu.
   `speak-all mouse-button off` removes it.
 
-The app can start at login, optionally minimized to the top-bar icon (General → Startup).
+The app can start at login, optionally minimized to the top-bar icon (General → Startup). Its
+close button hides the window to the top-bar icon; quit from the icon's menu.
 `speak-all online-only on` uses online voices only, with no offline fallback (text the privacy
 rules keep local, such as secrets, still uses the offline voice); it and `local-only` turn each other off.
 

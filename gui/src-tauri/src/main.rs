@@ -459,6 +459,16 @@ fn main() {
             }
             Ok(())
         })
+        // The window's close button hides it to the top-bar icon; Quit is in the icon's menu.
+        // Without a tray icon there'd be no way back, so it closes as usual.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && window.app_handle().tray_by_id("speak-all").is_some() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![daemon, doctor, setup_hotkeys, install_offline_voice, hotkeys_list, hotkey_set, hotkey_undo, hotkey_reset, setup_accessibility, menu_action, autostart_get, autostart_set, chrome_status, chrome_setup, mouse_button])
         .run(tauri::generate_context!())
         .expect("error while running Speak All");

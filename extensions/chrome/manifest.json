@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Speak All",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Right-click to read web pages aloud with Speak All: the selection, from here, or the whole page.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr8LfUTLOZmgii3+lbuM7L8BAaRTViwqtX7uiE7BRNRF3erWDPj910+tty+rHSOQKcaMGMADMtJ4Neo/pKaO40iaUwfaVVtv4Lx3f/l19/aadMx4L8VSdrhFS7QjpIh9uPHYtp4mYzPtIdOpEdVfnvnVVm/NqAHOTTVfC5X87k2TGsLdEEmd/3Bnme4mOAqa3GLw/WHsgeY4/Kiag6EhLPBKDc5xl+KIcvzDXpnwlASBQO5TDJBfFvP7Z+Q3acu68HkKEXVmuqYPCVHYbd12IdezRElpzh0zmkK1SuFVtCtUf6wRCox7C3eX7zlMszxz+W4jBRzTdvAeoRQvYookfwwIDAQAB",
   "permissions": ["contextMenus", "nativeMessaging", "scripting", "activeTab"],
