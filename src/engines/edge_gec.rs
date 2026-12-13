@@ -116,11 +116,11 @@ fn sha256_digest(data: &[u8]) -> [u8; 32] {
     let mut p = data[7..].to_vec();
     p.push(0x80);
     let zeros = (55i64 - length as i64).rem_euclid(64) as usize;
-    p.extend(std::iter::repeat(0u8).take(zeros));
+    p.extend(std::iter::repeat_n(0u8, zeros));
     p.extend(((length * 8) as u64).to_be_bytes());
     let mut state = sha256_init(&data[..7]);
-    for block in p.chunks_exact(64) {
-        let mut w: Vec<u32> = block.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+    for block in p.as_chunks::<64>().0 {
+        let mut w: Vec<u32> = block.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
         expand(&mut w, 16);
         state = add(state, rounds(state, &w, 0, &K));
     }
@@ -133,10 +133,10 @@ fn sha256_digest(data: &[u8]) -> [u8; 32] {
 
 fn words_le4_even(data: &[u8]) -> Vec<u32> {
     let mut d = data.to_vec();
-    while d.len() % 4 != 0 {
+    while !d.len().is_multiple_of(4) {
         d.push(0);
     }
-    let mut w: Vec<u32> = d.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut w: Vec<u32> = d.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if w.len() % 2 == 1 {
         w.push(0);
     }

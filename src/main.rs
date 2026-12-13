@@ -1,6 +1,7 @@
 //! Speak All: read any text on your desktop aloud (see PRD.md).
 
 mod audio;
+mod books;
 mod cache;
 mod capture;
 mod config;
@@ -11,6 +12,7 @@ mod hotkeys;
 mod ipc;
 mod mouse;
 mod native_host;
+mod pointer_menu;
 mod setup;
 mod text;
 
@@ -37,6 +39,9 @@ enum Cmd {
         /// plain | terminal | code | document
         #[arg(long)]
         profile: Option<String>,
+        /// Language to speak in, e.g. "en", "fr", "ta" (detected when omitted)
+        #[arg(long)]
+        lang: Option<String>,
     },
     /// Read the selected text in the focused window (press again to pause/resume)
     ReadSelection,
@@ -44,14 +49,45 @@ enum Cmd {
     ReadCursor,
     /// Read the selected text, or from the cursor when nothing is selected (press again to pause/resume)
     Read,
-    /// Pop up the Speak menu (speak selection, from cursor, pause, stop)
+    /// Pop up the Speak menu: at the mouse pointer when the GNOME Shell extension is on,
+    /// otherwise Speak All's pop-up window
     Menu,
-    /// Open and read a file (pdf, epub, mobi, azw3, md, txt, html) or a web page URL
+    /// The Speak menu at the mouse pointer (a GNOME Shell extension): status | enable | disable
+    PointerMenu {
+        #[arg(default_value = "status")]
+        action: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open and read a file (pdf, epub, mobi, azw3, docx, odt, md, txt, html) or a web page URL
     Open {
         target: String,
         /// Ignore the saved position and start from the beginning
         #[arg(long)]
         from_start: bool,
+        /// Start at this page: the book's printed page number (or "xii"), the PDF page, or
+        /// for books without page numbers an estimated page of about 250 words
+        #[arg(long)]
+        page: Option<String>,
+    },
+    /// List documents opened before, with how far each was read
+    Recent {
+        /// Print as JSON (for the app)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a file or web page into an audio file (.wav; .mp3/.ogg/.opus/.m4a/.flac with ffmpeg)
+    Export {
+        /// File or web page URL to read
+        target: String,
+        /// Audio file to write
+        out: String,
+        /// Speed (0.5–3.0); the current speed when omitted
+        #[arg(long)]
+        rate: Option<f32>,
+        /// Replace the output file if it exists
+        #[arg(long)]
+        force: bool,
     },
     Pause,
     Resume,
@@ -170,6 +206,14 @@ async fn send(req: &Request) -> anyhow::Result<Response> {
     Ok(serde_json::from_str(&resp)?)
 }
 
+/// A web address as given; a file as its full path (the daemon has its own working directory).
+fn absolute_target(target: String) -> anyhow::Result<String> {
+    if target.contains("://") {
+        return Ok(target);
+    }
+    Ok(std::fs::canonicalize(&target).map_err(|e| anyhow::anyhow!("{target}: {e}"))?.to_string_lossy().into_owned())
+}
+
 fn start_daemon() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     // Installed: let the systemd user service own the daemon, so the two never compete.
@@ -269,6 +313,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Cmd::MouseButton { button } => return mouse::command(&config::Config::load()?, &button),
         Cmd::Hotkeys { action, json } => return hotkeys_cmd(action, json),
         Cmd::Menu => return open_menu(),
+        Cmd::PointerMenu { action, json } => return pointer_menu::command(&action, json),
         Cmd::SetupHotkeys { apply } => return setup::hotkeys(apply),
         Cmd::Doctor { online } => return setup::doctor(online).await,
         Cmd::ClearCache => {
@@ -296,7 +341,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 }
             }
         }
-        Cmd::Say { text, profile } => {
+        Cmd::Say { text, profile, lang } => {
             let mut t = text.join(" ");
             if t == "-" || t.is_empty() {
                 t.clear();
@@ -306,18 +351,35 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 Some(p) => Some(p.parse::<text::Profile>().map_err(anyhow::Error::msg)?),
                 None => None,
             };
-            Request::Say { text: t, profile, lang: None, local: false }
+            Request::Say { text: t, profile, lang, local: false, url: None }
         }
         Cmd::ReadSelection => Request::ReadSelection,
         Cmd::ReadCursor => Request::ReadCursor,
         Cmd::Read => Request::Read,
-        Cmd::Open { target, from_start } => {
-            let target = if target.contains("://") {
-                target
-            } else {
-                std::fs::canonicalize(&target).map_err(|e| anyhow::anyhow!("{target}: {e}"))?.to_string_lossy().into_owned()
-            };
-            Request::Open { target, from_start }
+        Cmd::Open { target, from_start, page } => Request::Open { target: absolute_target(target)?, from_start, page },
+        Cmd::Recent { json } => {
+            let r = send(&Request::Recent).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r.data)?);
+                return Ok(0);
+            }
+            let rows = r.data.as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("No documents opened yet. Open one with: speak-all open <file or URL>");
+            }
+            for d in rows {
+                println!("{:>3}%  {}\n      {}", d["percent"].as_f64().unwrap_or(0.0), d["title"].as_str().unwrap_or(""), d["target"].as_str().unwrap_or(""));
+            }
+            return Ok(0);
+        }
+        Cmd::Export { target, out, rate, force } => {
+            // The daemon writes the file, so give it a full path.
+            let out = std::path::absolute(&out)?;
+            if out.exists() && !force {
+                anyhow::bail!("{} already exists (use --force to replace it)", out.display());
+            }
+            eprintln!("Reading into {} … (this takes a while for long documents)", out.display());
+            Request::Export { target: absolute_target(target)?, out: out.to_string_lossy().into_owned(), rate }
         }
         Cmd::Pause => Request::Pause,
         Cmd::Resume => Request::Resume,
@@ -427,6 +489,9 @@ fn hotkeys_cmd(action: Option<HotkeysCmd>, json: bool) -> anyhow::Result<i32> {
 /// Start the desktop app in pop-up menu mode, detached (a global shortcut runs this).
 fn open_menu() -> anyhow::Result<i32> {
     use std::os::unix::process::CommandExt;
+    if pointer_menu::show() {
+        return Ok(0);
+    }
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("speak-all-gui"))).filter(|p| p.is_file());
     let gui = beside.unwrap_or_else(|| "speak-all-gui".into());
     std::process::Command::new(&gui)

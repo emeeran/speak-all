@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlparse
 
 from gi.repository import GObject, Nautilus
 
-EXTS = (".pdf", ".epub", ".mobi", ".azw", ".azw3", ".md", ".markdown", ".txt", ".text", ".html", ".htm")
+EXTS = (".pdf", ".epub", ".mobi", ".azw", ".azw3", ".docx", ".odt", ".md", ".markdown", ".txt", ".text", ".html", ".htm")
 
 
 def _path(f):

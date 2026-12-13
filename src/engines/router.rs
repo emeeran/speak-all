@@ -32,9 +32,15 @@ pub struct Synthesized {
     pub stretch: f32,
 }
 
+/// Consecutive empty answers (across different texts) that open the circuit breaker.
+const REJECTED_LIMIT: u32 = 3;
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BreakerState {
     pub failures: u32,
+    /// Texts refused in a row (empty audio). One refusal is about the text; a run of them,
+    /// across different texts, means the service is failing quietly.
+    pub rejected: u32,
     #[serde(skip)]
     pub open_until: Option<Instant>,
     pub last_error: Option<String>,
@@ -64,6 +70,12 @@ impl Router {
         }
     }
 
+    /// Apply changed settings that the engines copied at start-up (Reload / Configure).
+    pub fn apply(&self, cfg: &Config) {
+        self.edge.apply(&cfg.edge);
+        self.cache.set_max_mb(cfg.cache.max_mb);
+    }
+
     fn open(&self, id: EngineId) -> bool {
         let b = self.breakers.lock().unwrap();
         b.get(id.name()).and_then(|s| s.open_until).map(|t| Instant::now() < t).unwrap_or(false)
@@ -75,6 +87,7 @@ impl Router {
         match result {
             Ok(()) => {
                 s.failures = 0;
+                s.rejected = 0;
                 s.open_until = None;
             }
             Err(EngineError::Blocked(e)) => {
@@ -93,6 +106,16 @@ impl Router {
                     s.open_until = Some(Instant::now() + Duration::from_secs(60));
                 }
             }
+            Err(EngineError::Rejected(e)) => {
+                s.rejected += 1;
+                s.last_error = Some(e.clone());
+                // Empty audio on consecutive requests is a breakage signal (PRD §8.4a/§8.7).
+                if s.rejected >= REJECTED_LIMIT {
+                    s.open_until = Some(Instant::now() + Duration::from_secs(blocked_minutes * 60));
+                    tracing::warn!("{}: circuit breaker open for {blocked_minutes} min after {} empty answers: {e}", id.name(), s.rejected);
+                }
+            }
+            // Not installed: says nothing about whether the engine is down.
             Err(EngineError::Unavailable(e)) => s.last_error = Some(e.clone()),
         }
     }
@@ -146,18 +169,26 @@ impl Router {
                     let pct = (((req.rate - 1.0) * 100.0).round() as i32).clamp(-50, cfg.edge.max_native_rate_pct);
                     let stretch = req.rate / (1.0 + pct as f32 / 100.0);
                     let key = AudioCache::key(&["edge", &voice, &pct.to_string(), req.text]);
-                    if req.cacheable {
+                    let use_cache = req.cacheable && cfg.cache.enabled;
+                    if use_cache {
                         if let Some(sp) = self.cache.get(&key) {
                             return Ok(Synthesized { speech: sp, engine: EngineId::Edge, voice, stretch });
                         }
                     }
-                    match self.edge.synthesize(req.text, &voice, pct, timeout).await {
-                        Ok(sp) => {
+                    let got = match self.edge.synthesize_mp3(req.text, &voice, pct, timeout).await {
+                        Ok((mp3, words)) => match crate::audio::decode::decode_mp3(&mp3) {
+                            Ok(samples) => Ok((mp3, samples, words)),
+                            Err(e) => Err(EngineError::Transient(format!("edge decode: {e}"))),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    match got {
+                        Ok((mp3, samples, words)) => {
                             self.record(EngineId::Edge, Ok(()), cfg.edge.breaker_minutes);
-                            if req.cacheable && cfg.cache.enabled {
-                                self.cache.put(&key, &sp);
+                            if use_cache {
+                                self.cache.put_mp3(&key, &mp3, &words);
                             }
-                            return Ok(Synthesized { speech: sp, engine: EngineId::Edge, voice, stretch });
+                            return Ok(Synthesized { speech: Speech::Pcm { samples, words }, engine: EngineId::Edge, voice, stretch });
                         }
                         Err(e) => {
                             tracing::warn!("edge failed: {e}");
@@ -175,7 +206,7 @@ impl Router {
                         continue;
                     }
                     let key = AudioCache::key(&["gtts", req.lang, &cfg.gtts.tld, req.text]);
-                    if req.cacheable {
+                    if req.cacheable && cfg.cache.enabled {
                         if let Some(sp) = self.cache.get(&key) {
                             return Ok(Synthesized { speech: sp, engine: EngineId::Gtts, voice: format!("gtts-{}", req.lang), stretch: req.rate });
                         }
@@ -235,5 +266,45 @@ impl Router {
             }
         }
         Err(if errors.is_empty() { "no engine available (check consent, privacy settings and local voice)".into() } else { errors.join("; ") })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router() -> Router {
+        Router::new(Arc::new(RwLock::new(Config::default())))
+    }
+
+    #[test]
+    fn two_blocks_open_the_breaker() {
+        let r = router();
+        let e = EngineError::Blocked("HTTP 403".into());
+        r.record(EngineId::Edge, Err(&e), 30);
+        assert!(!r.open(EngineId::Edge));
+        r.record(EngineId::Edge, Err(&e), 30);
+        assert!(r.open(EngineId::Edge));
+        r.record(EngineId::Edge, Ok(()), 30);
+        assert!(!r.open(EngineId::Edge));
+    }
+
+    #[test]
+    fn a_refused_text_does_not_open_the_breaker_but_a_run_does() {
+        let r = router();
+        let e = EngineError::Rejected("no audio".into());
+        // Refusals between successes: each is about its own text.
+        for _ in 0..5 {
+            r.record(EngineId::Edge, Err(&e), 30);
+            r.record(EngineId::Edge, Ok(()), 30);
+        }
+        assert!(!r.open(EngineId::Edge));
+        // Nothing but empty answers: the service is failing quietly.
+        for _ in 0..REJECTED_LIMIT - 1 {
+            r.record(EngineId::Edge, Err(&e), 30);
+        }
+        assert!(!r.open(EngineId::Edge));
+        r.record(EngineId::Edge, Err(&e), 30);
+        assert!(r.open(EngineId::Edge));
     }
 }

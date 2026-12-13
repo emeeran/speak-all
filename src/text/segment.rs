@@ -42,6 +42,11 @@ fn is_abbreviation(text: &str, dot: usize) -> bool {
     ABBREVIATIONS.contains(&w.as_str())
 }
 
+fn ends_with_etc(before: &str) -> bool {
+    let b = before.as_bytes();
+    b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b"etc") && (b.len() == 3 || !b[b.len() - 4].is_ascii_alphanumeric())
+}
+
 /// Split cleaned text into sentences. Line breaks are hard boundaries (cleaned text keeps
 /// newlines only where they are meaningful: paragraphs, terminal lines, list items).
 pub fn sentences(text: &str) -> Vec<Sentence> {
@@ -71,11 +76,9 @@ pub fn sentences(text: &str) -> Vec<Sentence> {
             let at_end = next.is_none();
             let followed_by_space = next.map(|n| n.is_whitespace()).unwrap_or(false);
             if at_end || cjk || followed_by_space {
-                let abbrev = c == '.' && !at_end && is_abbreviation(text, i) && {
-                    // Abbreviation is a boundary only if the next word is capitalized after a known
-                    // sentence-final abbreviation like "etc." — keep it simple: not a boundary.
-                    true
-                };
+                // An abbreviation's dot is not a boundary, except "etc." before a capitalised
+                // word, which nearly always ends the sentence ("…pens, etc. Then we left.").
+                let abbrev = c == '.' && !at_end && is_abbreviation(text, i) && !(ends_with_etc(&text[..i]) && text[j..].trim_start().chars().next().is_some_and(|n| n.is_uppercase()));
                 if !abbrev {
                     boundary_end = Some(j);
                 }
@@ -204,6 +207,11 @@ mod tests {
             texts("Dr. Smith paid $3.50 for it, e.g. coffee. Then left."),
             vec!["Dr. Smith paid $3.50 for it, e.g. coffee.", "Then left."]
         );
+    }
+
+    #[test]
+    fn etc_ends_a_sentence_before_a_capital() {
+        assert_eq!(texts("Bring pens, paper, etc. Then we start. Fetch etc. and more."), vec!["Bring pens, paper, etc.", "Then we start.", "Fetch etc. and more."]);
     }
 
     #[test]

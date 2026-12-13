@@ -1,6 +1,8 @@
 //! Document loading (PRD §6.4, §6.5): TXT, Markdown, EPUB, MOBI/AZW3, PDF and web pages.
 //! Headless extraction for the CLI and daemon; the reader window (TASKS M2) renders visually.
 
+use crate::books;
+use crate::config::TextCfg;
 use crate::text::Profile;
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -15,6 +17,11 @@ pub struct Doc {
     pub profile: Profile,
     /// Content hash used for resume positions (PRD D-8).
     pub key: String,
+    /// Page labels ("xi", "1", "2"…) by page index; the text marks where each page starts
+    /// (`books::page_mark`). Empty when the document has no pages of its own.
+    pub pages: Vec<String>,
+    /// For a web page: the address it was finally served from, after redirects.
+    pub final_url: Option<String>,
 }
 
 fn key_of(bytes: &[u8]) -> String {
@@ -24,7 +31,30 @@ fn key_of(bytes: &[u8]) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
-pub async fn load(target: &str, code_blocks: &str) -> Result<Doc> {
+/// A book as read: the announcement ("Title. By Author.") and the text from where the story
+/// starts, with page markers.
+pub struct Book {
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    pub text: String,
+    pub pages: Vec<String>,
+}
+
+impl Book {
+    fn into_doc(self, fallback_title: String, key: String) -> Doc {
+        // Only a title the book itself gives is announced, never a file name.
+        let own = self.title.filter(|t| !t.trim().is_empty());
+        let announce = own.as_deref().map(|t| books::announcement(t, &self.authors)).unwrap_or_default();
+        let title = own.unwrap_or(fallback_title);
+        let text = format!("{announce}{}", self.text);
+        Doc { title, text, profile: Profile::Document, key, final_url: None, pages: self.pages }
+    }
+}
+
+/// Front matter is never more than this share of a book.
+const FRONT_MATTER_MAX: f64 = 0.3;
+
+pub async fn load(target: &str, opts: &TextCfg) -> Result<Doc> {
     if target.starts_with("http://") || target.starts_with("https://") {
         return load_url(target).await;
     }
@@ -33,24 +63,22 @@ pub async fn load(target: &str, code_blocks: &str) -> Result<Doc> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string();
     let key = key_of(&bytes);
-    let (title, text, profile) = match ext.as_str() {
-        "md" | "markdown" => (stem, markdown_to_text(&decode_text(&bytes), code_blocks), Profile::Plain),
-        "epub" => {
-            let (t, body) = epub_text(&bytes)?;
-            (t.unwrap_or(stem), body, Profile::Document)
-        }
-        "mobi" | "azw" | "azw3" | "prc" => {
-            let (t, body) = mobi_text(path)?;
-            (if t.is_empty() { stem } else { t }, body, Profile::Document)
-        }
-        "pdf" => (stem, pdf_text(path).await?, Profile::Document),
-        "html" | "htm" | "xhtml" => (stem, html_to_text(&decode_text(&bytes)), Profile::Plain),
-        _ => (stem, decode_text(&bytes), Profile::Plain),
+    let skip = opts.skip_front_matter;
+    let plain = |title: String, text: String, profile: Profile| Doc { title, text, profile, key: key.clone(), final_url: None, pages: Vec::new() };
+    let doc = match ext.as_str() {
+        "md" | "markdown" => plain(stem, markdown_to_text(&decode_text(&bytes), &opts.code_blocks), Profile::Plain),
+        "epub" => epub_book(&bytes, skip)?.into_doc(stem, key.clone()),
+        "mobi" | "azw" | "azw3" | "prc" => mobi_book(path, skip)?.into_doc(stem, key.clone()),
+        "pdf" => pdf_book(path, skip).await?.into_doc(stem, key.clone()),
+        "docx" => plain(stem, docx_text(&bytes)?, Profile::Document),
+        "odt" => plain(stem, odt_text(&bytes)?, Profile::Document),
+        "html" | "htm" | "xhtml" => plain(stem, html_to_text(&decode_text(&bytes)), Profile::Plain),
+        _ => plain(stem, decode_text(&bytes), Profile::Plain),
     };
-    if !text.chars().any(|c| c.is_alphanumeric()) {
+    if !doc.text.chars().any(|c| c.is_alphanumeric()) {
         bail!("no readable text found in {target} (scanned PDF? OCR is not implemented yet)");
     }
-    Ok(Doc { title, text, profile, key })
+    Ok(doc)
 }
 
 /// UTF-8 (with BOM), UTF-16 (with BOM), otherwise Latin-1 (PRD D-5).
@@ -60,7 +88,7 @@ pub fn decode_text(b: &[u8]) -> String {
     }
     if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
         let le = b[0] == 0xFF;
-        let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        let units: Vec<u16> = b[2..].as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
         return String::from_utf16_lossy(&units);
     }
     match std::str::from_utf8(b) {
@@ -117,16 +145,53 @@ pub fn markdown_to_text(md: &str, code_blocks: &str) -> String {
     out.replace(".\n\n.", ".").trim().to_string()
 }
 
-static SCRIPT_STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<(script|style|head|nav|aside|figure)[^>]*>.*?</(script|style|head|nav|aside|figure)>").unwrap());
-static PAGEBREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<[^>]*epub:type="pagebreak"[^>]*>.*?</[^>]+>|<[^>]*aria-hidden="true"[^>]*>.*?</[^>]+>"#).unwrap());
+/// Elements whose whole content is not for reading. One pattern per element, so that
+/// `<header>` is not mistaken for `<head>` and an element only ends at its own closing tag.
+static UNREAD: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    ["script", "style", "head", "nav", "aside", "figure"].iter().map(|t| Regex::new(&format!(r"(?is)<{t}\b[^>]*>.*?</{t}\s*>")).unwrap()).collect()
+});
+/// A printed-page marker (`epub:type="pagebreak"`, `role="doc-pagebreak"`), self-closing or
+/// with the page number inside. (Self-closing ones used to swallow the text up to the next
+/// closing tag.)
+static PAGEBREAK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<[^>]*\b(?:epub:type|role)="[^"]*pagebreak[^"]*"[^>]*?(?:/>|>(.*?)</[^>]+>)"#).unwrap()
+});
+static HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<[^>]*aria-hidden="true"[^>]*>.*?</[^>]+>"#).unwrap());
+static ATTR_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b(?:title|aria-label)="([^"]+)""#).unwrap());
+
+/// Page markers in place of the printed-page elements; their labels are added to `labels`.
+fn mark_pagebreaks(html: &str, labels: &mut Vec<String>) -> String {
+    PAGEBREAK
+        .replace_all(html, |c: &regex::Captures| {
+            let tag = &c[0];
+            let open = tag.split('>').next().unwrap_or(tag);
+            let inner = c.get(1).map(|m| TAG.replace_all(m.as_str(), "").trim().to_string()).unwrap_or_default();
+            let attr = ATTR_TITLE.captures(open).map(|a| a[1].to_string()).unwrap_or_default();
+            let id = ATTR_ID.captures(open).map(|a| a[1].trim_start_matches(|c: char| !c.is_ascii_digit()).to_string()).unwrap_or_default();
+            let raw = [attr, inner, id].into_iter().find(|s| !s.trim().is_empty()).unwrap_or_default();
+            let label = raw.trim().trim_start_matches("Page").trim_start_matches("page").trim().to_string();
+            if label.is_empty() {
+                return " ".to_string();
+            }
+            labels.push(label);
+            format!(" {} ", books::page_mark(labels.len() - 1))
+        })
+        .into_owned()
+}
 static BLOCK_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</(p|div|h[1-6]|li|tr|blockquote|section|article|dd|dt|pre)>|<br\s*/?>").unwrap());
 static HEADING_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</h[1-6]>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);").unwrap());
 
 pub fn html_to_text(html: &str) -> String {
-    let s = SCRIPT_STYLE.replace_all(html, "");
-    let s = PAGEBREAK.replace_all(&s, "");
+    let mut s = std::borrow::Cow::Borrowed(html);
+    for re in UNREAD.iter() {
+        if let std::borrow::Cow::Owned(o) = re.replace_all(&s, "") {
+            s = std::borrow::Cow::Owned(o);
+        }
+    }
+    let s = PAGEBREAK.replace_all(&s, " ");
+    let s = HIDDEN.replace_all(&s, "");
     let s = HEADING_END.replace_all(&s, ".\n\n");
     let s = BLOCK_END.replace_all(&s, "\n\n");
     let s = TAG.replace_all(&s, "");
@@ -168,8 +233,49 @@ static ROOTFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"full-path="([^
 static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<(?:\w+:)?item\b[^>]*>"#).unwrap());
 static ATTR_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bid="([^"]+)""#).unwrap());
 static ATTR_HREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bhref="([^"]+)""#).unwrap());
-static ITEMREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<(?:\w+:)?itemref\b[^>]*\bidref="([^"]+)""#).unwrap());
 static DC_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<dc:title[^>]*>(.*?)</dc:title>").unwrap());
+static DC_CREATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<dc:creator([^>]*)>(.*?)</dc:creator>").unwrap());
+/// EPUB 3 role refinement: `<meta refines="#creator2" property="role">ill</meta>`.
+static ROLE_META: LazyLock<Regex> = LazyLock::new(|| Regex::new(r##"(?s)<meta\b[^>]*refines="#([^"]+)"[^>]*property="role"[^>]*>(.*?)</meta>"##).unwrap());
+static ATTR_ROLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\brole="([^"]+)""#).unwrap());
+static ATTR_PROPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bproperties="([^"]+)""#).unwrap());
+static ITEMREF_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<(?:\w+:)?itemref\b[^>]*>"#).unwrap());
+static ATTR_IDREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bidref="([^"]+)""#).unwrap());
+/// EPUB 2 guide entry for where the text starts.
+static GUIDE_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<reference\b[^>]*\btype="(?:text|bodymatter|start)"[^>]*>"#).unwrap());
+/// EPUB 3 landmark for where the text starts.
+static LANDMARK_BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<a\b[^>]*epub:type="[^"]*bodymatter[^"]*"[^>]*>"#).unwrap());
+
+/// Authors only: not editors, illustrators or translators.
+fn epub_authors(opf: &str) -> Vec<String> {
+    let roles: std::collections::HashMap<String, String> = ROLE_META.captures_iter(opf).map(|c| (c[1].to_string(), c[2].trim().to_lowercase())).collect();
+    DC_CREATOR
+        .captures_iter(opf)
+        .filter(|c| {
+            let attrs = &c[1];
+            let role = ATTR_ROLE.captures(attrs).map(|r| r[1].to_lowercase()).or_else(|| ATTR_ID.captures(attrs).and_then(|i| roles.get(&i[1]).cloned()));
+            role.is_none_or(|r| r == "aut")
+        })
+        .map(|c| html_to_text(&c[2]))
+        .filter(|a| !a.trim().is_empty())
+        .collect()
+}
+
+/// `href` relative to `dir` ("OEBPS/"), without its "#fragment", with "../" resolved.
+fn resolve(dir: &str, href: &str) -> String {
+    let mut parts: Vec<String> = dir.split('/').filter(|p| !p.is_empty()).map(str::to_string).collect();
+    let decoded = percent_decode(href.split('#').next().unwrap_or(href));
+    for seg in decoded.split('/') {
+        match seg {
+            ".." => {
+                parts.pop();
+            }
+            "." | "" => {}
+            s => parts.push(s.to_string()),
+        }
+    }
+    parts.join("/")
+}
 
 fn zip_read(z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Result<String> {
     let mut f = z.by_name(name).with_context(|| format!("missing {name} in EPUB"))?;
@@ -197,7 +303,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// EPUB 2/3 in spine order (PRD D-2). DRM-protected books are detected and refused.
-pub fn epub_text(bytes: &[u8]) -> Result<(Option<String>, String)> {
+pub fn epub_book(bytes: &[u8], skip_front_matter: bool) -> Result<Book> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     if z.by_name("META-INF/encryption.xml").is_ok() {
         let enc = zip_read(&mut z, "META-INF/encryption.xml").unwrap_or_default();
@@ -210,30 +316,86 @@ pub fn epub_text(bytes: &[u8]) -> Result<(Option<String>, String)> {
     let opf = zip_read(&mut z, &opf_path)?;
     let base = opf_path.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
     let title = DC_TITLE.captures(&opf).map(|c| html_to_text(&c[1]));
+    let authors = epub_authors(&opf);
     let mut manifest = std::collections::HashMap::new();
+    let mut nav = None;
     for m in ITEM.find_iter(&opf) {
         let tag = m.as_str();
         if let (Some(id), Some(href)) = (ATTR_ID.captures(tag), ATTR_HREF.captures(tag)) {
-            manifest.insert(id[1].to_string(), href[1].to_string());
-        }
-    }
-    let mut out = Vec::new();
-    for r in ITEMREF.captures_iter(&opf) {
-        if let Some(href) = manifest.get(&r[1]) {
-            let name = format!("{base}{}", percent_decode(href.split('#').next().unwrap_or(href)));
-            if let Ok(html) = zip_read(&mut z, &name) {
-                let t = html_to_text(&html);
-                if !t.trim().is_empty() {
-                    out.push(t);
-                }
+            let path = resolve(&base, &href[1]);
+            if ATTR_PROPS.captures(tag).is_some_and(|p| p[1].split_whitespace().any(|x| x == "nav")) {
+                nav = Some(path.clone());
             }
+            manifest.insert(id[1].to_string(), path);
         }
     }
-    Ok((title, out.join("\n\n")))
+    let mut labels = Vec::new();
+    let mut sections = Vec::new();
+    let mut paths = Vec::new();
+    for tag in ITEMREF_TAG.find_iter(&opf).map(|m| m.as_str()) {
+        let Some(path) = ATTR_IDREF.captures(tag).and_then(|r| manifest.get(&r[1]).cloned()) else { continue };
+        if let Ok(html) = zip_read(&mut z, &path) {
+            let text = html_to_text(&mark_pagebreaks(&html, &mut labels));
+            let aside = tag.contains(r#"linear="no""#);
+            let name = format!("{path} {}", ATTR_IDREF.captures(tag).map(|r| r[1].to_string()).unwrap_or_default());
+            sections.push(books::Section { name, text, aside });
+            paths.push(path);
+        }
+    }
+    // Where the book says its text starts: EPUB 3 landmarks, else the EPUB 2 guide.
+    let landmark = nav
+        .and_then(|n| {
+            let doc = zip_read(&mut z, &n).ok()?;
+            let dir = n.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+            LANDMARK_BODY.find(&doc).and_then(|a| ATTR_HREF.captures(a.as_str())).map(|h| resolve(&dir, &h[1]))
+        })
+        .or_else(|| GUIDE_TEXT.find(&opf).and_then(|r| ATTR_HREF.captures(r.as_str())).map(|h| resolve(&base, &h[1])));
+    let hint = landmark.and_then(|l| paths.iter().position(|p| *p == l));
+    let start = if skip_front_matter { books::story_start(&sections, hint, FRONT_MATTER_MAX) } else { 0 };
+    Ok(Book { title, authors, text: books::join_from(&sections, start), pages: labels })
 }
 
+static DOCX_PARA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</w:p>").unwrap());
+static DOCX_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<w:(br|cr)\b[^>]*/>").unwrap());
+static DOCX_TAB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<w:tab\b[^>]*/>").unwrap());
+/// Text that is not part of the reading flow: deleted (tracked) text and field codes.
+static DOCX_HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<w:(delText|instrText)\b[^>]*>.*?</w:(delText|instrText)>").unwrap());
+
+/// Word documents (.docx): the main story, one paragraph per `w:p`.
+pub fn docx_text(bytes: &[u8]) -> Result<String> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("not a Word document (.docx)")?;
+    let xml = zip_read(&mut z, "word/document.xml").context("not a Word document (.docx)")?;
+    let s = DOCX_HIDDEN.replace_all(&xml, "");
+    let s = DOCX_PARA.replace_all(&s, "</p>");
+    let s = DOCX_BREAK.replace_all(&s, "<br/>");
+    let s = DOCX_TAB.replace_all(&s, " ");
+    Ok(html_to_text(&s))
+}
+
+static ODT_PARA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</text:(p|h)>").unwrap());
+static ODT_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<text:line-break\b[^>]*/>").unwrap());
+static ODT_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<text:(tab|s)\b[^>]*/>").unwrap());
+static ODT_BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<office:body\b.*</office:body>").unwrap());
+/// Tracked deletions and comments are kept in the file but are not part of the text.
+static ODT_HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<text:tracked-changes\b.*?</text:tracked-changes>|<office:annotation\b.*?</office:annotation>").unwrap());
+
+/// OpenDocument text (.odt, LibreOffice Writer).
+pub fn odt_text(bytes: &[u8]) -> Result<String> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("not an OpenDocument text file (.odt)")?;
+    let xml = zip_read(&mut z, "content.xml").context("not an OpenDocument text file (.odt)")?;
+    let body = ODT_BODY.find(&xml).map(|m| m.as_str()).unwrap_or(&xml);
+    let s = ODT_HIDDEN.replace_all(body, "");
+    let s = ODT_PARA.replace_all(&s, "</p>");
+    let s = ODT_BREAK.replace_all(&s, "<br/>");
+    let s = ODT_SPACE.replace_all(&s, " ");
+    Ok(html_to_text(&s))
+}
+
+static MOBI_GUIDE_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<reference\b[^>]*\btype="(?:text|start)"[^>]*\bfilepos=0*(\d+)"#).unwrap());
+static MOBI_PAGEBREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<mbp:pagebreak\s*/?>").unwrap());
+
 /// MOBI / AZW3 (DRM-free only, PRD D-3).
-pub fn mobi_text(path: &Path) -> Result<(String, String)> {
+pub fn mobi_book(path: &Path, skip_front_matter: bool) -> Result<Book> {
     let m = mobi::Mobi::from_path(path).map_err(|e| anyhow::anyhow!("cannot parse MOBI: {e:?}"))?;
     let html = m.content_as_string_lossy();
     let text = html_to_text(&html);
@@ -241,11 +403,31 @@ pub fn mobi_text(path: &Path) -> Result<(String, String)> {
     if text.len() > 200 && printable * 10 < text.chars().count() * 6 {
         bail!("This book is DRM-protected and can't be read.");
     }
-    Ok((m.title(), text))
+    // Sections between page breaks; the guide gives the byte where the text starts.
+    let text_at = MOBI_GUIDE_TEXT
+        .captures(&html)
+        .and_then(|c| c[1].parse::<usize>().ok())
+        .filter(|&p| p < html.len() && html.is_char_boundary(p) && html[p..].starts_with('<'));
+    let mut sections = Vec::new();
+    let mut hint = None;
+    let mut from = 0;
+    let breaks = MOBI_PAGEBREAK.find_iter(&html).map(|b| (b.start(), b.end())).chain([(html.len(), html.len())]);
+    for (a, b) in breaks {
+        if text_at.is_some_and(|t| t >= from && t < a) {
+            hint = Some(sections.len());
+        }
+        sections.push(books::Section { name: String::new(), text: html_to_text(&html[from..a]), aside: false });
+        from = b;
+    }
+    let start = if skip_front_matter { books::story_start(&sections, hint, FRONT_MATTER_MAX) } else { 0 };
+    let title = Some(m.title()).filter(|t| !t.trim().is_empty());
+    let authors = m.author().map(|a| a.split(['&', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    Ok(Book { title, authors, text: books::join_from(&sections, start), pages: Vec::new() })
 }
 
 /// PDF via poppler's `pdftotext`, with repeated header/footer and page-number removal (PRD D-1).
-pub async fn pdf_text(path: &Path) -> Result<String> {
+/// Pages are the PDF's own. A long PDF with its title and author set is read as a book.
+pub async fn pdf_book(path: &Path, skip_front_matter: bool) -> Result<Book> {
     let out = tokio::process::Command::new("pdftotext")
         .args(["-enc", "UTF-8"])
         .arg(path)
@@ -257,15 +439,51 @@ pub async fn pdf_text(path: &Path) -> Result<String> {
         bail!("pdftotext failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let paged = String::from_utf8_lossy(&out.stdout);
-    Ok(strip_headers_footers(&paged).unwrap_or_else(|| paged.replace('\u{c}', "\n")))
+    let pages = strip_headers_footers(&paged);
+    let labels: Vec<String> = (1..=pages.len()).map(|n| n.to_string()).collect();
+    let sections: Vec<books::Section> = pages
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| books::Section { name: String::new(), text: format!("{} {p}", books::page_mark(i)), aside: false })
+        .collect();
+    let (title, authors) = pdf_info(path).await;
+    let is_book = sections.len() >= 20 && title.is_some() && !authors.is_empty();
+    let start = if skip_front_matter && is_book { books::story_start_by_heading(&sections, FRONT_MATTER_MAX) } else { 0 };
+    // Pages are joined like lines: a sentence may run on to the next page.
+    let moved: String = sections[..start].iter().flat_map(|s| s.text.chars().filter(|&c| books::is_mark(c))).collect();
+    let body = sections[start..].iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
+    let text = format!("{moved}{body}");
+    Ok(if is_book { Book { title, authors, text, pages: labels } } else { Book { title: None, authors: Vec::new(), text, pages: labels } })
+}
+
+/// Title and authors from the PDF's document information, when set.
+async fn pdf_info(path: &Path) -> (Option<String>, Vec<String>) {
+    let Ok(out) = tokio::process::Command::new("pdfinfo").args(["-enc", "UTF-8"]).arg(path).output().await else {
+        return (None, Vec::new());
+    };
+    let info = String::from_utf8_lossy(&out.stdout);
+    let field = |name: &str| info.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    // Publishing tools fill these with junk: "Microsoft Word - draft.docx", "TPJ 2008.indd",
+    // "untitled", and an account name ("EPP0010", "jsmith") for the author.
+    let file_name = Regex::new(r"(?i)\.(docx?|indd|qxd|pdf|tex|dvi|ps|odt|rtf|pages)\b").unwrap();
+    let title = field("Title:").filter(|t| !file_name.is_match(t) && !t.eq_ignore_ascii_case("untitled") && !t.starts_with("Microsoft"));
+    let authors = field("Author:")
+        .map(|a| a.split([';', '&']).map(|x| x.trim().to_string()).filter(|x| x.contains(' ') || x.contains(',')).filter(|x| !x.chars().any(|c| c.is_ascii_digit())).collect())
+        .unwrap_or_default();
+    (title, authors)
 }
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
 
-pub fn strip_headers_footers(paged: &str) -> Option<String> {
-    let pages: Vec<&str> = paged.split('\u{c}').filter(|p| !p.trim().is_empty()).collect();
-    if pages.len() < 3 {
-        return None;
+/// The pages of `pdftotext` output (split at form feeds), without running headers, footers
+/// and page numbers. Blank pages are kept so page numbers stay right.
+pub fn strip_headers_footers(paged: &str) -> Vec<String> {
+    let mut pages: Vec<&str> = paged.split('\u{c}').collect();
+    if pages.last().is_some_and(|p| p.trim().is_empty()) {
+        pages.pop();
+    }
+    if pages.iter().filter(|p| !p.trim().is_empty()).count() < 3 {
+        return pages.into_iter().map(str::to_string).collect();
     }
     let edge_lines = |p: &str| -> Vec<String> {
         let lines: Vec<&str> = p.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -295,7 +513,7 @@ pub fn strip_headers_footers(paged: &str) -> Option<String> {
             .collect();
         out.push(kept.join("\n"));
     }
-    Some(out.join("\n"))
+    out
 }
 
 /// Web page by URL (PRD W-6): fetch without cookies, extract the article with Readability.
@@ -305,15 +523,18 @@ pub async fn load_url(url: &str) -> Result<Doc> {
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
     let resp = client.get(url).send().await?.error_for_status()?;
+    let final_url = Some(resp.url().to_string());
     let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let bytes = resp.bytes().await?;
     let key = key_of(&bytes);
     if ctype.contains("pdf") || url.to_lowercase().ends_with(".pdf") {
         let tmp = std::env::temp_dir().join(format!("speak-all-{key}.pdf"));
         std::fs::write(&tmp, &bytes)?;
-        let text = pdf_text(&tmp).await;
+        let book = pdf_book(&tmp, true).await;
         let _ = std::fs::remove_file(&tmp);
-        return Ok(Doc { title: url.to_string(), text: text?, profile: Profile::Document, key });
+        let mut doc = book?.into_doc(url.to_string(), key);
+        doc.final_url = final_url;
+        return Ok(doc);
     }
     let html = decode_text(&bytes);
     let mut r = dom_smoothie::Readability::new(html.as_str(), Some(url), None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -323,7 +544,7 @@ pub async fn load_url(url: &str) -> Result<Doc> {
     if text.split_whitespace().count() < 30 {
         bail!("could not find article text; this page may need JavaScript. Open it in your browser and use the extension");
     }
-    Ok(Doc { title: article.title, text, profile: Profile::Plain, key })
+    Ok(Doc { title: article.title, text, profile: Profile::Plain, key, final_url, pages: Vec::new() })
 }
 
 #[cfg(test)]
@@ -343,11 +564,38 @@ mod tests {
     }
 
     #[test]
+    fn header_element_is_read_and_elements_end_at_their_own_tag() {
+        let t = html_to_text("<body><header><h1>Chapter One</h1></header><p>First.</p><nav><a>Menu</a></nav><p>Second.</p><figure><img/></figure></body>");
+        assert_eq!(t, "Chapter One.\n\nFirst.\n\nSecond.");
+    }
+
+    fn zip_of(name: &str, content: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(content.as_bytes()).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn docx() {
+        let xml = r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Tom &amp; </w:t></w:r><w:r><w:t>Ann</w:t><w:tab/><w:t>left.</w:t><w:br/><w:t>Next line.</w:t></w:r><w:r><w:delText>gone</w:delText></w:r></w:p></w:body></w:document>"#;
+        assert_eq!(docx_text(&zip_of("word/document.xml", xml)).unwrap(), "Report\n\nTom & Ann left.\n\nNext line.");
+        assert!(docx_text(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn odt() {
+        let xml = r#"<office:document-content><office:automatic-styles><style:style style:name="P1"/></office:automatic-styles><office:body><office:text><text:tracked-changes><text:p>deleted</text:p></text:tracked-changes><text:h text:outline-level="1">Title</text:h><text:p>One<text:s/>two<text:line-break/>three.</text:p></office:text></office:body></office:document-content>"#;
+        assert_eq!(odt_text(&zip_of("content.xml", xml)).unwrap(), "Title\n\nOne two\n\nthree.");
+    }
+
+    #[test]
     fn headers_footers() {
         let bodies = ["Alpha begins the story.", "Bravo continues it.", "Charlie text of page three.", "Delta adds detail.", "Echo concludes."];
         let page = |n: usize| format!("My Paper Title\n{}\nSomething unique {}.\n{n}\n", bodies[n - 1], "x".repeat(n));
         let doc: String = (1..=5).map(page).collect::<Vec<_>>().join("\u{c}");
-        let out = strip_headers_footers(&doc).unwrap();
+        let out = strip_headers_footers(&doc).join("\n");
         assert!(!out.contains("My Paper Title"));
         assert!(out.contains("Charlie text of page three."));
         assert!(!out.lines().any(|l| l.trim() == "3"));

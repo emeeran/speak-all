@@ -228,6 +228,16 @@ async fn mouse_button(button: String) -> Result<String, String> {
     run(tokio::process::Command::new(cli_binary()).args(["mouse-button", &button])).await.map(|s| s.trim().to_string())
 }
 
+/// The Speak menu at the mouse pointer (GNOME Shell extension): status | enable | disable.
+#[tauri::command]
+async fn pointer_menu(action: String) -> Result<Value, String> {
+    if !matches!(action.as_str(), "status" | "enable" | "disable") {
+        return Err(format!("unknown action {action}"));
+    }
+    let out = run(tokio::process::Command::new(cli_binary()).args(["pointer-menu", &action, "--json"])).await?;
+    serde_json::from_str(out.trim()).map_err(|e| e.to_string())
+}
+
 /// Every global shortcut with its default, previous binding and conflicts.
 #[tauri::command]
 async fn hotkeys_list() -> Result<Value, String> {
@@ -364,7 +374,7 @@ fn show_main(app: &tauri::AppHandle) {
 fn open_menu_window(app: &tauri::App) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, "menu", WebviewUrl::App("menu.html".into()))
         .title("Speak All")
-        .inner_size(290.0, 268.0)
+        .inner_size(240.0, 118.0)
         .resizable(false)
         .decorations(false)
         .always_on_top(true)
@@ -469,7 +479,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![daemon, doctor, setup_hotkeys, install_offline_voice, hotkeys_list, hotkey_set, hotkey_undo, hotkey_reset, setup_accessibility, menu_action, autostart_get, autostart_set, chrome_status, chrome_setup, mouse_button])
+        .invoke_handler(tauri::generate_handler![daemon, doctor, setup_hotkeys, install_offline_voice, hotkeys_list, hotkey_set, hotkey_undo, hotkey_reset, setup_accessibility, menu_action, autostart_get, autostart_set, chrome_status, chrome_setup, mouse_button, pointer_menu])
         .run(tauri::generate_context!())
         .expect("error while running Speak All");
 }

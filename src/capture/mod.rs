@@ -18,6 +18,8 @@ pub struct Captured {
     pub strategy: String,
     pub app: String,
     pub role: String,
+    /// Title of the window the text came from (private-window detection); may be empty.
+    pub title: String,
 }
 
 impl Captured {
@@ -76,9 +78,7 @@ async fn atspi(cmd: &str, timeout: Duration) -> HelperOut {
 }
 
 async fn wayland_primary(timeout: Duration) -> Option<String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return None;
-    }
+    std::env::var_os("WAYLAND_DISPLAY")?;
     if let Some(t) = run("wl-paste", &["--primary", "--no-newline", "--type", "text"], timeout).await {
         return Some(t);
     }
@@ -89,9 +89,7 @@ async fn wayland_primary(timeout: Duration) -> Option<String> {
 }
 
 async fn x11_primary(timeout: Duration) -> Option<String> {
-    if std::env::var_os("DISPLAY").is_none() {
-        return None;
-    }
+    std::env::var_os("DISPLAY")?;
     run("xclip", &["-o", "-selection", "primary"], timeout).await
 }
 
@@ -147,22 +145,22 @@ pub async fn selection(cfg: &Config) -> Option<Captured> {
     let (a, wl) = tokio::join!(atspi_fut, wl_fut);
     for strategy in &cfg.capture.order {
         match strategy.as_str() {
-            "atspi" if a.ok && a.text.trim().len() > 0 => {
-                return Some(Captured { text: a.text.clone(), strategy: "atspi".into(), app: a.app.clone(), role: a.role.clone() });
+            "atspi" if a.ok && !a.text.trim().is_empty() => {
+                return Some(Captured { text: a.text.clone(), strategy: "atspi".into(), app: a.app.clone(), role: a.role.clone(), title: a.title.clone() });
             }
             "kitty" => {
                 let k = kitty(cfg, "selection", t).await;
                 if usable(&k) {
-                    return Some(Captured { text: k.unwrap(), strategy: "kitty".into(), app: "kitty".into(), role: "terminal".into() });
+                    return Some(Captured { text: k.unwrap(), strategy: "kitty".into(), app: "kitty".into(), role: "terminal".into(), title: String::new() });
                 }
             }
             "wayland-primary" if usable(&wl) => {
-                return Some(Captured { text: wl.clone().unwrap(), strategy: "wayland-primary".into(), app: a.app.clone(), role: a.role.clone() });
+                return Some(Captured { text: wl.clone().unwrap(), strategy: "wayland-primary".into(), app: a.app.clone(), role: a.role.clone(), title: a.title.clone() });
             }
             "x11-primary" => {
                 let x = x11_primary(t).await;
                 if usable(&x) {
-                    return Some(Captured { text: x.unwrap(), strategy: "x11-primary".into(), app: a.app.clone(), role: a.role.clone() });
+                    return Some(Captured { text: x.unwrap(), strategy: "x11-primary".into(), app: a.app.clone(), role: a.role.clone(), title: a.title.clone() });
                 }
             }
             _ => {}
@@ -177,7 +175,7 @@ pub async fn current_selection(cfg: &Config) -> Option<Captured> {
     let t = Duration::from_millis(cfg.capture.timeout_ms);
     let a = atspi("selection", t).await;
     if a.ok && !a.text.trim().is_empty() {
-        return Some(Captured { text: a.text, strategy: "atspi".into(), app: a.app, role: a.role });
+        return Some(Captured { text: a.text, strategy: "atspi".into(), app: a.app, role: a.role, title: a.title });
     }
     if a.error == "no selection" {
         return None;
@@ -194,21 +192,21 @@ pub async fn from_cursor(cfg: &Config) -> Result<Captured, String> {
         let (title, captured, code) = (a.title.clone(), a.text.clone(), cfg.text.code_blocks.clone());
         let full = tokio::task::spawn_blocking(move || obsidian::extend(&title, &captured, &code)).await.ok().flatten();
         if let Some(text) = full {
-            return Ok(Captured { text, strategy: "obsidian-note".into(), app: a.app, role: a.role });
+            return Ok(Captured { text, strategy: "obsidian-note".into(), app: a.app, role: a.role, title: a.title });
         }
     }
     if a.ok && a.text.trim().len() > 20 {
-        return Ok(Captured { text: a.text, strategy: "atspi-cursor".into(), app: a.app, role: a.role });
+        return Ok(Captured { text: a.text, strategy: "atspi-cursor".into(), app: a.app, role: a.role, title: a.title });
     }
     let app = a.app.to_lowercase();
     if cfg.terminal.use_tmux && kitty_target(cfg).is_none() {
-        if let Some(s) = tmux_from_cursor(t).await.filter(|s| s.trim().len() > 0) {
-            return Ok(Captured { text: s, strategy: "tmux-cursor".into(), app: a.app.clone(), role: "terminal".into() });
+        if let Some(s) = tmux_from_cursor(t).await.filter(|s| !s.trim().is_empty()) {
+            return Ok(Captured { text: s, strategy: "tmux-cursor".into(), app: a.app.clone(), role: "terminal".into(), title: a.title.clone() });
         }
     }
     if cfg.terminal.use_wezterm && (app.contains("wezterm") || app.is_empty()) {
-        if let Some(s) = wezterm_from_cursor(t).await.filter(|s| s.trim().len() > 0) {
-            return Ok(Captured { text: s, strategy: "wezterm-cursor".into(), app: "wezterm".into(), role: "terminal".into() });
+        if let Some(s) = wezterm_from_cursor(t).await.filter(|s| !s.trim().is_empty()) {
+            return Ok(Captured { text: s, strategy: "wezterm-cursor".into(), app: "wezterm".into(), role: "terminal".into(), title: String::new() });
         }
     }
     Err(cursor_hint(cfg, &a))

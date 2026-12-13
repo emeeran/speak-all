@@ -68,8 +68,8 @@ pub fn parse(s: &str) -> Option<(Vec<&'static str>, String)> {
             rest = &r[end + 1..];
         }
         tokens.push(rest.to_string());
-    } else if s.ends_with("++") {
-        tokens = s[..s.len() - 2].split('+').map(str::to_string).collect();
+    } else if let Some(head) = s.strip_suffix("++") {
+        tokens = head.split('+').map(str::to_string).collect();
         tokens.push("+".into());
     } else {
         tokens = s.split('+').map(|t| t.trim().to_string()).collect();

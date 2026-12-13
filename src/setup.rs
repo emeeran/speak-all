@@ -225,11 +225,10 @@ pub fn ensure_browser_host() -> Vec<&'static str> {
             continue;
         }
         let f = root.join("NativeMessagingHosts").join(format!("{}.json", crate::native_host::HOST_NAME));
-        if std::fs::read_to_string(&f).ok().as_deref() != Some(body.as_str()) {
-            if std::fs::create_dir_all(f.parent().unwrap()).is_err() || std::fs::write(&f, &body).is_err() {
+        if std::fs::read_to_string(&f).ok().as_deref() != Some(body.as_str())
+            && (std::fs::create_dir_all(f.parent().unwrap()).is_err() || std::fs::write(&f, &body).is_err()) {
                 continue;
             }
-        }
         done.push(name);
     }
     done

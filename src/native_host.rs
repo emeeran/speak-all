@@ -19,6 +19,9 @@ struct Msg {
     /// From a private (incognito) window: read with the offline voice (PRD §8.8).
     #[serde(default)]
     incognito: bool,
+    /// Address of the page, checked against `privacy.deny_domains`.
+    #[serde(default)]
+    url: String,
 }
 
 pub fn is_invocation(arg: &str) -> bool {
@@ -53,7 +56,7 @@ fn request_for(m: Msg) -> Result<Request, String> {
             if m.text.trim().is_empty() {
                 return Err("No text to read".into());
             }
-            Request::Say { text: m.text, profile: None, lang: None, local: m.incognito }
+            Request::Say { text: m.text, profile: None, lang: None, local: m.incognito, url: Some(m.url).filter(|u| !u.is_empty()) }
         }
         "toggle" => Request::Toggle,
         "stop" => Request::Stop,
@@ -118,8 +121,8 @@ mod tests {
 
     #[test]
     fn requests() {
-        let m = |a: &str, t: &str, i: bool| Msg { action: a.into(), text: t.into(), incognito: i };
-        assert!(matches!(request_for(m("say", "Hello", true)), Ok(Request::Say { local: true, .. })));
+        let m = |a: &str, t: &str, i: bool| Msg { action: a.into(), text: t.into(), incognito: i, url: "https://example.org/a".into() };
+        assert!(matches!(request_for(m("say", "Hello", true)), Ok(Request::Say { local: true, url: Some(_), .. })));
         assert!(request_for(m("say", "  ", false)).is_err());
         assert!(matches!(request_for(m("stop", "", false)), Ok(Request::Stop)));
         assert!(request_for(m("rm -rf", "", false)).is_err());

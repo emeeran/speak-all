@@ -2,7 +2,8 @@
 
 Reads any text on your Linux desktop aloud in a natural voice: the selection in any window
 (terminals included), from the text cursor to the end, documents (PDF, EPUB, MOBI/AZW3,
-Markdown, TXT, HTML) and web pages by URL. A single small Rust binary plus a background
+Word .docx, OpenDocument .odt, Markdown, TXT, HTML) and web pages by URL. It can also read
+a document into an audio file. A single small Rust binary plus a background
 daemon. See [PRD.md](PRD.md) for the full design and [TASKS.md](TASKS.md) for status.
 
 ## Voices (all free of cost)
@@ -14,8 +15,9 @@ daemon. See [PRD.md](PRD.md) for the full design and [TASKS.md](TASKS.md) for st
 | 3 | Offline provider (choose in the window or `[local] engine`): **Kokoro-82M** (Apache-2.0, most natural) or **Piper** (GPL-3.0 code, public-domain LJSpeech voice, lighter/faster) | **offline**, CPU | `scripts/install-local-voice.sh kokoro` / `… piper [voice]` |
 
 Online voices are used only after you agree in `speak-all setup`. Secrets (tokens, keys,
-passwords), private browser windows, apps on the deny-list and (by default) terminal text
-are always read offline. `speak-all local-only on` keeps everything on this computer.
+passwords), private browser windows (recognised by the window title, or by the browser
+extension), apps on the deny-list, pages from sites in `privacy.deny_domains` and (by
+default) terminal text are always read offline. `speak-all local-only on` keeps everything on this computer.
 The Edge and Google endpoints are unofficial and may change or stop working; Speak All
 then switches to the offline voice automatically (circuit breaker). Robotic formant voices
 (speech-dispatcher/eSpeak) are never used: without an offline voice installed, an outage
@@ -26,8 +28,8 @@ is reported instead.
 ### Desktop app (.deb)
 
 ```sh
-scripts/build-deb.sh                                   # → dist/speak-all_0.3.1_amd64.deb
-sudo apt install ./dist/speak-all_0.3.1_amd64.deb
+scripts/build-deb.sh                                   # → dist/speak-all_0.4.1_amd64.deb
+sudo apt install ./dist/speak-all_0.4.1_amd64.deb
 ```
 
 The package installs the **Speak All** window (`speak-all-gui`, in the app menu and in
@@ -59,7 +61,7 @@ installer uses `uv` if present, otherwise `python3-venv`.
 | Super+Alt+A | `speak-all read`: the selection if you just selected text, otherwise from the cursor to the end (press again: pause/resume) |
 | (unassigned) | `speak-all read-selection`: the selection only |
 | Super+Alt+R | `speak-all read-cursor` |
-| Super+Alt+Space | `speak-all menu`: a small pop-up menu — Speak selection, Speak from cursor, Pause/resume, Stop (keys 1–5, Esc closes) |
+| Super+Alt+Space | `speak-all menu`: the Speak menu — Speak selected, Speak from cursor (at the mouse pointer with the GNOME extension, see below; keys 1–2, Esc closes) |
 | Super+Alt+X | `speak-all stop` |
 | Super+Alt+] / [ | `speak-all faster` / `slower` |
 | Super+Alt+. / , | `speak-all next` / `prev` (`-p` for paragraphs) |
@@ -97,6 +99,10 @@ from its Markdown file, since the editor only exposes the lines on screen. In te
 speak-all say "Hello there"              # or: some-command | speak-all say -
 speak-all open book.epub                 # resumes where you stopped; --from-start to restart
 speak-all open https://example.com/article
+speak-all recent                         # documents opened before, with how far each was read
+speak-all export book.epub book.wav      # read into an audio file instead of the speakers
+speak-all export notes.docx notes.mp3 --rate 1.25   # .mp3/.ogg/.opus/.m4a/.flac need ffmpeg
+speak-all say --lang fr "Bonjour tout le monde"     # choose the language instead of detecting it
 speak-all status                         # title, %, engine (☁ online / ⌂ offline), sentence
 speak-all rate 1.5
 speak-all voices en-GB                   # list Edge voices
@@ -120,10 +126,17 @@ rate = 1.25
 [privacy]
 terminal_to_third_party = true   # allow online voices for terminal text
 deny_apps = ["keepassxc", "bitwarden"]
+deny_domains = ["mybank.com"]    # pages from these sites (and their subdomains) stay offline;
+                                 # applies to the browser extension and to `open <URL>`
 
 [text.lexicon]
 "kubectl" = "cube control"
 ```
+
+Logs are in `~/.cache/speak-all`: `daemon.log` (when the CLI started the daemon; otherwise
+`journalctl --user -u speak-all`), `audio-sink.log`, and `kokoro-helper.log` /
+`piper-helper.log` for an offline voice that fails to load. Online audio is cached there
+too, as the MP3 that was received (`speak-all clear-cache` empties it).
 
 ## Layout
 
@@ -131,14 +144,16 @@ deny_apps = ["keepassxc", "bitwarden"]
 src/main.rs            CLI (auto-starts the daemon)
 src/daemon.rs          sessions, look-ahead synthesis, seek/rate, resume positions, IPC server
 src/engines/           router (tiers, breakers, privacy), edge (+ edge_gec token), gtts, kokoro
-src/audio/             MP3 decode, WSOLA time-stretch, paced PipeWire playback
+src/audio/             MP3 decode, WSOLA time-stretch, paced PipeWire playback, WAV writer (export)
 src/capture/           selection / from-cursor capture (AT-SPI, Wayland/X11 PRIMARY, kitty, tmux, wezterm)
 src/text/              cleaning (terminal/code/doc profiles), segmentation, number normalisation, secrets, language ID
-src/docs.rs            PDF, EPUB, MOBI, Markdown, TXT, HTML, URL (Readability)
+src/docs.rs            PDF, EPUB, MOBI, DOCX, ODT, Markdown, TXT, HTML, URL (Readability)
+src/cache.rs           audio cache for online voices (MP3 as received, least recently used evicted)
 gui/src-tauri/         desktop window (Tauri v2): thin client of the daemon socket
 gui/dist/              window UI (plain HTML/CSS/JS, no build step)
 packaging/deb/         .desktop template and systemd unit for the .deb
-helpers/               atspi_helper.py, kokoro_helper.py
+helpers/               atspi_helper.py, kokoro_helper.py, piper_helper.py
+.github/workflows/     CI: build, test and lint the core program
 ```
 
 ## Licence

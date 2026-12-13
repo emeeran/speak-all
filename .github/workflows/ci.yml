@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Build, test and lint (speak-all)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The desktop window (gui/src-tauri) needs WebKitGTK; the core program does not.
+      - run: cargo build -p speak-all --locked
+      - run: cargo test -p speak-all --locked
+      - run: cargo clippy -p speak-all --all-targets --locked
+      - name: Shell and JavaScript syntax
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+          for f in gui/dist/*.js extensions/chrome/*.js; do node --check "$f"; done
+          python3 -m py_compile helpers/*.py packaging/nautilus/speak_all.py

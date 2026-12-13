@@ -16,7 +16,7 @@ pub fn number_words(n: u64) -> String {
     }
     if n < 100 {
         let t = TENS[(n / 10) as usize];
-        return if n % 10 == 0 { t.into() } else { format!("{t}-{}", ONES[(n % 10) as usize]) };
+        return if n.is_multiple_of(10) { t.into() } else { format!("{t}-{}", ONES[(n % 10) as usize]) };
     }
     if n < 1000 {
         let rest = n % 100;
@@ -83,7 +83,7 @@ fn int_words(s: &str) -> String {
 /// Expand numbers and symbols for English local synthesis. Other languages pass through.
 pub fn normalize_en(text: &str) -> String {
     let t = VERSION.replace_all(text, |c: &regex::Captures| {
-        format!("version {}", c[1].split('.').map(|p| int_words(p)).collect::<Vec<_>>().join(" point "))
+        format!("version {}", c[1].split('.').map(int_words).collect::<Vec<_>>().join(" point "))
     });
     let t = CURRENCY.replace_all(&t, |c: &regex::Captures| {
         let unit = match &c[1] {

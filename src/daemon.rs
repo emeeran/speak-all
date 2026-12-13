@@ -3,6 +3,7 @@
 use crate::audio::{self, player, stretch::time_stretch};
 use crate::capture;
 use crate::config::{data_dir, Config};
+use crate::books;
 use crate::docs;
 use crate::engines::router::{ChunkRequest, Router};
 use crate::engines::{Speech, SAMPLE_RATE};
@@ -25,11 +26,21 @@ struct Prepared {
     #[allow(dead_code)]
     profile: Profile,
     doc_key: Option<String>,
+    /// File path or address of the document, for the recent-documents list.
+    doc_target: Option<String>,
     source: String,
     app: String,
+    /// Language to speak in, when the caller chose one (otherwise detected per chunk).
+    lang: Option<String>,
     cacheable: bool,
     /// Why third-party engines are not allowed for this text, if so.
     local_reason: Option<String>,
+    /// Where page markers were in the text: (page index, offset). See `books`.
+    page_marks: Vec<(usize, usize)>,
+    /// Pages of a document: (label, offset where it starts), and whether they are the
+    /// document's own (printed or PDF pages) rather than estimated.
+    pages: Vec<(String, usize)>,
+    pages_exact: bool,
 }
 
 struct Session {
@@ -48,7 +59,37 @@ struct Position {
     offset: usize,
     title: String,
     updated: i64,
+    /// File path or address, so the document can be opened again from the recent list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// Length of the document's text in bytes (for the percentage read).
+    #[serde(default)]
+    len: usize,
 }
+
+/// Where a text came from, for the privacy rules.
+#[derive(Default)]
+struct Origin {
+    source: String,
+    app: String,
+    window: String,
+    url: Option<String>,
+    /// Where a fetched page really came from, after redirects (a short link, say).
+    fetched_url: Option<String>,
+}
+
+impl Origin {
+    fn of(source: &str) -> Self {
+        Self { source: source.into(), ..Default::default() }
+    }
+
+    fn capture(c: &capture::Captured) -> Self {
+        Self { source: c.strategy.clone(), app: c.app.clone(), window: c.title.clone(), url: None, fetched_url: None }
+    }
+}
+
+/// Positions kept in `positions.json`; the least recently read are dropped beyond this.
+const MAX_POSITIONS: usize = 300;
 
 pub struct Daemon {
     cfg: Arc<RwLock<Config>>,
@@ -67,11 +108,173 @@ fn load_positions() -> Positions {
     std::fs::read(positions_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save_position(key: &str, title: &str, offset: usize) {
+fn prune_positions(p: &mut Positions) {
+    if p.0.len() > MAX_POSITIONS {
+        let mut by_age: Vec<(i64, String)> = p.0.iter().map(|(k, v)| (v.updated, k.clone())).collect();
+        by_age.sort();
+        for (_, k) in by_age.into_iter().take(p.0.len() - MAX_POSITIONS) {
+            p.0.remove(&k);
+        }
+    }
+}
+
+/// Where to resume a document: its own saved position, or, when its content changed since
+/// (a web page's ads and tokens, an edited file), the newest position saved for the same
+/// file or address.
+fn saved_offset(p: &Positions, key: &str, target: &str) -> usize {
+    if let Some(pos) = p.0.get(key) {
+        return pos.offset;
+    }
+    p.0.values().filter(|v| v.target.as_deref() == Some(target)).max_by_key(|v| v.updated).map(|v| v.offset).unwrap_or(0)
+}
+
+fn save_position(key: &str, pos: Position) {
     let mut p = load_positions();
-    p.0.insert(key.to_string(), Position { offset, title: title.to_string(), updated: chrono::Utc::now().timestamp() });
+    // One position per file or address: the content key changes whenever the content does.
+    if let Some(t) = &pos.target {
+        p.0.retain(|k, v| k == key || v.target.as_ref() != Some(t));
+    }
+    p.0.insert(key.to_string(), pos);
+    prune_positions(&mut p);
+    let Ok(data) = serde_json::to_vec_pretty(&p) else { return };
     let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(positions_path(), serde_json::to_vec_pretty(&p).unwrap_or_default());
+    // Write beside the file and rename: a crash mid-write must not lose every position.
+    let tmp = data_dir().join(format!("positions.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, data).is_err() || std::fs::rename(&tmp, positions_path()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Browsers mark private windows in the window title: "… — Mozilla Firefox Private Browsing",
+/// "… - Google Chrome (Incognito)", "… - Microsoft Edge [InPrivate]", "… - Brave (Private)".
+fn is_private_window(app: &str, window: &str) -> bool {
+    let (a, w) = (app.to_lowercase(), window.trim().to_lowercase());
+    a.contains("private") || a.contains("incognito") || a.contains("tor browser")
+        || ["(incognito)", "[inprivate]", "(inprivate)", "(private)", "(private browsing)"].iter().any(|m| w.contains(m))
+        || w.ends_with("private browsing")
+        || w.ends_with("private window")
+}
+
+/// The host of an address, in the form deny-list entries are compared in: lowercase, punycode
+/// for international names, no port, no trailing dot, no leading "www.".
+fn host_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let h = u.host_str()?.trim_end_matches('.').to_lowercase();
+    let h = h.strip_prefix("www.").unwrap_or(&h).to_string();
+    Some(h).filter(|h| !h.is_empty())
+}
+
+/// A `privacy.deny_domains` entry as a host: "https://www.Bank.com:443/login", "bank.com/",
+/// "*.bank.com" and "bank.com" all become "bank.com"; "bücher.de" becomes its punycode form.
+fn deny_host(entry: &str) -> Option<String> {
+    let e = entry.trim();
+    let e = e.strip_prefix("*.").unwrap_or(e);
+    if e.is_empty() {
+        return None;
+    }
+    if e.contains("://") { host_of(e) } else { host_of(&format!("http://{e}")) }
+}
+
+/// The `privacy.deny_domains` entry that covers this address ("example.com" also covers
+/// "mail.example.com").
+fn denied_domain(deny: &[String], url: &str) -> Option<String> {
+    let host = host_of(url)?;
+    deny.iter().filter_map(|d| deny_host(d)).find(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Why this text must stay on this computer (PRD §8.8), if it must.
+fn local_reason(cfg: &Config, profile: Profile, o: &Origin) -> Option<String> {
+    let app_l = o.app.to_lowercase();
+    if cfg.privacy.deny_apps.iter().any(|d| !d.is_empty() && app_l.contains(&d.to_lowercase())) {
+        Some(format!("app '{}' is on the privacy deny-list", o.app))
+    } else if let Some(d) = [&o.url, &o.fetched_url].into_iter().flatten().find_map(|u| denied_domain(&cfg.privacy.deny_domains, u)) {
+        Some(format!("site '{d}' is on the privacy deny-list"))
+    } else if profile == Profile::Terminal && !cfg.privacy.terminal_to_third_party {
+        Some("terminal text is set to read locally".into())
+    } else if is_private_window(&o.app, &o.window) {
+        Some("private browsing window".into())
+    } else {
+        None
+    }
+}
+
+/// Synthesis pieces `(start, end, paragraph_end)` from sentence `first_idx` on: no piece is
+/// longer than ~2,900 bytes (Edge request limit) and the first is short for a fast start.
+fn pieces_from(text: &str, sentences: &[segment::Sentence], first_idx: usize, cfg: &Config) -> Vec<(usize, usize, bool)> {
+    let mut chunks = segment::chunks(text, &sentences[first_idx..], cfg.routing.first_chunk_chars, cfg.routing.chunk_chars);
+    for c in chunks.iter_mut() {
+        c.first_sentence += first_idx;
+    }
+    let mut pieces: Vec<(usize, usize, bool)> = Vec::new();
+    for c in &chunks {
+        let para_end = sentences[c.first_sentence + c.sentence_count - 1].para_end;
+        let max = if pieces.is_empty() { cfg.routing.first_chunk_chars.max(120) } else { 2900 };
+        let parts = segment::split_long(&text[c.start..c.end], max);
+        let n = parts.len();
+        for (k, (a, b)) in parts.into_iter().enumerate() {
+            pieces.push((c.start + a, c.start + b, para_end && k + 1 == n));
+        }
+    }
+    pieces
+}
+
+/// One piece of text turned into audio ready to play or write to a file.
+struct Rendered {
+    samples: Vec<f32>,
+    words: Vec<crate::engines::WordTiming>,
+    engine: crate::engines::EngineId,
+    voice: String,
+}
+
+struct RenderOpts<'a> {
+    /// Language chosen by the caller; detected when `None`.
+    lang: Option<&'a str>,
+    /// The privacy rules keep this text on this computer.
+    keep_local: bool,
+    rate: f32,
+    first: bool,
+    cacheable: bool,
+    para_end: bool,
+}
+
+/// Synthesize one piece: secret handling, language, engine choice, then trim, stretch,
+/// loudness and the pause that follows it.
+async fn render(router: &Router, chunk_text: &str, o: RenderOpts<'_>) -> Result<Rendered, String> {
+    let cfg = router.cfg.read().unwrap().clone();
+    let secret = cfg.privacy.detect_secrets != "off" && secrets::contains_secret(chunk_text);
+    // Tokens and keys skew language identification: detect on the redacted text.
+    let lang = match o.lang {
+        Some(l) => l.to_string(),
+        None if cfg.voice.auto_language => {
+            let lang_text = if secret { secrets::redact(chunk_text) } else { chunk_text.to_string() };
+            lang::detect(&lang_text, &cfg.voice.default_language)
+        }
+        None => cfg.voice.default_language.clone(),
+    };
+    let redact = secret && cfg.privacy.detect_secrets == "redact";
+    let synth_text = if redact { secrets::redact(chunk_text) } else { chunk_text.to_string() };
+    let local_only = o.keep_local || (secret && !redact);
+    if secret {
+        tracing::debug!("secret detected: {}", if redact { "redacted before synthesis" } else { "read with the offline voice" });
+    }
+    let req = ChunkRequest { text: &synth_text, lang: &lang, rate: o.rate, local_only, first: o.first, cacheable: o.cacheable && !secret };
+    let s = router.synthesize(&req).await?;
+    let Speech::Pcm { samples, mut words } = s.speech;
+    let lead_trim = samples.iter().position(|x| x.abs() > 0.004).unwrap_or(0).saturating_sub((SAMPLE_RATE / 50) as usize);
+    let trimmed = audio::trim_silence(&samples, 20).to_vec();
+    let shift_ms = lead_trim as f64 / SAMPLE_RATE as f64 * 1000.0;
+    let mut pcm = if (s.stretch - 1.0).abs() > 0.02 { time_stretch(&trimmed, SAMPLE_RATE, s.stretch) } else { trimmed };
+    audio::normalize_loudness(&mut pcm, 0.1);
+    let f = s.stretch.max(0.1) as f64;
+    for w in words.iter_mut() {
+        w.start_ms = ((w.start_ms - shift_ms).max(0.0)) / f;
+        w.dur_ms /= f;
+    }
+    if redact {
+        words.clear();
+    }
+    pcm.extend(audio::silence(if o.para_end { 450 } else { 160 }));
+    Ok(Rendered { samples: pcm, words, engine: s.engine, voice: s.voice })
 }
 
 pub fn notify(title: &str, body: &str) {
@@ -116,21 +319,30 @@ impl Daemon {
         self.cfg.read().unwrap().clone()
     }
 
-    fn prepare(&self, raw: &str, profile: Profile, title: String, source: String, app: String, doc_key: Option<String>, cacheable: bool) -> Prepared {
+    /// `doc` is the resume key and the path or address of a document.
+    fn prepare(&self, raw: &str, profile: Profile, title: String, origin: Origin, doc: Option<(String, String)>, cacheable: bool) -> Prepared {
         let cfg = self.cfg();
         let cleaned = clean::clean(raw, profile, &cfg.clean_options());
         let cleaned = apply_lexicon(&cleaned, &cfg.text.lexicon);
-        let app_l = app.to_lowercase();
-        let local_reason = if cfg.privacy.deny_apps.iter().any(|d| !d.is_empty() && app_l.contains(&d.to_lowercase())) {
-            Some(format!("app '{app}' is on the privacy deny-list"))
-        } else if profile == Profile::Terminal && !cfg.privacy.terminal_to_third_party {
-            Some("terminal text is set to read locally".into())
-        } else if app_l.contains("private") || app_l.contains("incognito") {
-            Some("private browsing window".into())
-        } else {
-            None
-        };
-        Prepared { text: Arc::new(cleaned), title, profile, doc_key, source, app, cacheable, local_reason }
+        // Page markers came through cleaning in place; take them out before anything is read.
+        let (cleaned, page_marks) = books::take_page_marks(&cleaned);
+        let local_reason = local_reason(&cfg, profile, &origin);
+        let (doc_key, doc_target) = doc.map(|(k, t)| (Some(k), Some(t))).unwrap_or_default();
+        Prepared {
+            text: Arc::new(cleaned),
+            title,
+            profile,
+            doc_key,
+            doc_target,
+            source: origin.source,
+            app: origin.app,
+            lang: None,
+            cacheable,
+            local_reason,
+            page_marks,
+            pages: Vec::new(),
+            pages_exact: false,
+        }
     }
 
     async fn stop_session(&self) -> Option<Session> {
@@ -138,17 +350,24 @@ impl Daemon {
         if let Some(s) = &s {
             s.shared.stop.store(true, Ordering::SeqCst);
             s.producer.abort();
-            self.save_session_position(s);
+            self.save_session_position(s, None);
         }
         s
     }
 
-    fn save_session_position(&self, s: &Session) {
-        if let Some(key) = &s.prepared.doc_key {
+    /// Save where a document session is, unless it is still at `last_saved`. Returns the
+    /// offset now on disk.
+    fn save_session_position(&self, s: &Session, last_saved: Option<usize>) -> Option<usize> {
+        let key = s.prepared.doc_key.as_ref()?;
+        let off = {
             let p = s.shared.progress.lock().unwrap();
-            let off = if p.finished && p.error.is_none() { 0 } else { p.current_offset() };
-            save_position(key, &s.prepared.title, off);
+            if p.finished && p.error.is_none() { 0 } else { p.current_offset() }
+        };
+        if last_saved != Some(off) {
+            let pos = Position { offset: off, title: s.prepared.title.clone(), updated: chrono::Utc::now().timestamp(), target: s.prepared.doc_target.clone(), len: s.prepared.text.len() };
+            save_position(key, pos);
         }
+        Some(off)
     }
 
     fn current_offset(s: &Session) -> usize {
@@ -168,21 +387,7 @@ impl Daemon {
         }
         let cfg = self.cfg();
         let first_idx = Self::sentence_at(&sentences, offset);
-        let mut chunks = segment::chunks(&prep.text, &sentences[first_idx..], cfg.routing.first_chunk_chars, cfg.routing.chunk_chars);
-        for c in chunks.iter_mut() {
-            c.first_sentence += first_idx;
-        }
-        // Expand into pieces no longer than ~2,900 bytes (Edge request limit) and mark paragraph ends.
-        let mut pieces: Vec<(usize, usize, bool)> = Vec::new();
-        for c in &chunks {
-            let para_end = sentences[c.first_sentence + c.sentence_count - 1].para_end;
-            let max = if pieces.is_empty() { cfg.routing.first_chunk_chars.max(120) } else { 2900 };
-            let parts = segment::split_long(&prep.text[c.start..c.end], max);
-            let n = parts.len();
-            for (k, (a, b)) in parts.into_iter().enumerate() {
-                pieces.push((c.start + a, c.start + b, para_end && k + 1 == n));
-            }
-        }
+        let pieces = pieces_from(&prep.text, &sentences, first_idx, &cfg);
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let shared = player::Shared::new(cfg.voice.volume);
@@ -195,51 +400,19 @@ impl Daemon {
         let text = prep.text.clone();
         let rate = self.rate.clone();
         let sh = shared.clone();
-        let local_reason = prep.local_reason.clone();
+        let keep_local = prep.local_reason.is_some();
+        let forced_lang = prep.lang.clone();
         let cacheable = prep.cacheable;
         let producer = tokio::spawn(async move {
-            let mut warned_local = false;
             for (i, (a, b, para_end)) in pieces.into_iter().enumerate() {
                 if sh.stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let cfg = router.cfg.read().unwrap().clone();
-                let chunk_text = &text[a..b];
-                let secret = cfg.privacy.detect_secrets != "off" && secrets::contains_secret(chunk_text);
-                // Tokens and keys skew language identification: detect on the redacted text.
-                let lang_text = if secret { secrets::redact(chunk_text) } else { chunk_text.to_string() };
-                let lang = if cfg.voice.auto_language { lang::detect(&lang_text, &cfg.voice.default_language) } else { cfg.voice.default_language.clone() };
-                let redact = secret && cfg.privacy.detect_secrets == "redact";
-                let synth_text = if redact { secrets::redact(chunk_text) } else { chunk_text.to_string() };
-                let local_only = local_reason.is_some() || (secret && !redact);
-                if secret && !warned_local {
-                    tracing::info!("secret detected: reading chunk {i} locally");
-                    warned_local = true;
-                }
                 let r = *rate.lock().unwrap();
-                let req = ChunkRequest { text: &synth_text, lang: &lang, rate: r, local_only, first: i == 0, cacheable: cacheable && !secret };
-                match router.synthesize(&req).await {
-                    Ok(s) => {
-                        let speech = match s.speech {
-                            Speech::Pcm { samples, mut words } => {
-                                let lead_trim = samples.iter().position(|x| x.abs() > 0.004).unwrap_or(0).saturating_sub((SAMPLE_RATE / 50) as usize);
-                                let trimmed = audio::trim_silence(&samples, 20).to_vec();
-                                let shift_ms = lead_trim as f64 / SAMPLE_RATE as f64 * 1000.0;
-                                let mut pcm = if (s.stretch - 1.0).abs() > 0.02 { time_stretch(&trimmed, SAMPLE_RATE, s.stretch) } else { trimmed };
-                                audio::normalize_loudness(&mut pcm, 0.1);
-                                let f = s.stretch.max(0.1) as f64;
-                                for w in words.iter_mut() {
-                                    w.start_ms = ((w.start_ms - shift_ms).max(0.0)) / f;
-                                    w.dur_ms /= f;
-                                }
-                                if redact {
-                                    words.clear();
-                                }
-                                pcm.extend(audio::silence(if para_end { 450 } else { 160 }));
-                                Speech::Pcm { samples: pcm, words }
-                            }
-                        };
-                        let item = player::PlayItem { chunk: i, doc_offset: a, speech, engine: s.engine, voice: s.voice };
+                let opts = RenderOpts { lang: forced_lang.as_deref(), keep_local, rate: r, first: i == 0, cacheable, para_end };
+                match render(&router, &text[a..b], opts).await {
+                    Ok(r) => {
+                        let item = player::PlayItem { chunk: i, doc_offset: a, speech: Speech::Pcm { samples: r.samples, words: r.words }, engine: r.engine, voice: r.voice };
                         if tx.send(item).await.is_err() {
                             break;
                         }
@@ -261,6 +434,7 @@ impl Daemon {
         // Monitor: persist document position, clear the session when finished.
         let me = self.clone();
         tokio::spawn(async move {
+            let mut saved = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let mut guard = me.session.lock().await;
@@ -268,7 +442,8 @@ impl Daemon {
                 if s.id != id {
                     break;
                 }
-                me.save_session_position(s);
+                // Only written when the position moved (not while paused).
+                saved = me.save_session_position(s, saved);
                 let finished = s.shared.progress.lock().unwrap().finished;
                 if finished {
                     *guard = None;
@@ -281,6 +456,81 @@ impl Daemon {
             msg.push_str(&format!(" (offline voice: {n})"));
         }
         Response::ok(msg)
+    }
+
+    fn doc_origin(source: &str, target: &str, doc: &docs::Doc) -> Origin {
+        let url = Some(target.to_string()).filter(|t| t.starts_with("http://") || t.starts_with("https://"));
+        Origin { url, fetched_url: doc.final_url.clone(), ..Origin::of(source) }
+    }
+
+    /// Read a document into an audio file. WAV is written directly; other formats (mp3, ogg,
+    /// opus, m4a, flac) are converted with ffmpeg when it is installed.
+    async fn export(self: &Arc<Self>, target: &str, out: &str, rate: Option<f32>) -> Response {
+        let cfg = self.cfg();
+        let out_path = std::path::PathBuf::from(out);
+        let ext = out_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let convert = match ext.as_str() {
+            "wav" => false,
+            "mp3" | "ogg" | "opus" | "m4a" | "flac" => {
+                if !crate::engines::kokoro::which("ffmpeg") {
+                    return Response::err(format!("writing .{ext} needs ffmpeg (sudo apt install ffmpeg); .wav works without it"));
+                }
+                true
+            }
+            _ => return Response::err("the output file must end in .wav, .mp3, .ogg, .opus, .m4a or .flac"),
+        };
+        let doc = match docs::load(target, &cfg.text).await {
+            Ok(d) => d,
+            Err(e) => return Response::err(e.to_string()),
+        };
+        let origin = Self::doc_origin("export", target, &doc);
+        let prep = self.prepare(&doc.text, doc.profile, doc.title, origin, None, true);
+        let sentences = segment::sentences(&prep.text);
+        if sentences.is_empty() {
+            return Response::err("Nothing to read");
+        }
+        let pieces = pieces_from(&prep.text, &sentences, 0, &cfg);
+        let rate = rate.unwrap_or_else(|| *self.rate.lock().unwrap()).clamp(0.5, 3.0);
+        let wav_path = if convert { out_path.with_extension(format!("{}.part.wav", std::process::id())) } else { out_path.clone() };
+        let mut wav = match audio::wav::Writer::create(&wav_path, SAMPLE_RATE) {
+            Ok(w) => w,
+            Err(e) => return Response::err(format!("cannot write {}: {e}", wav_path.display())),
+        };
+        let keep_local = prep.local_reason.is_some();
+        for (a, b, para_end) in pieces {
+            let opts = RenderOpts { lang: None, keep_local, rate, first: false, cacheable: true, para_end };
+            let written = match render(&self.router, &prep.text[a..b], opts).await {
+                Ok(r) => wav.write(&r.samples).map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                drop(wav);
+                let _ = std::fs::remove_file(&wav_path);
+                return Response::err(format!("export stopped at {}%: {e}", a * 100 / prep.text.len().max(1)));
+            }
+        }
+        let secs = wav.seconds();
+        if let Err(e) = wav.finish() {
+            let _ = std::fs::remove_file(&wav_path);
+            return Response::err(format!("cannot finish {}: {e}", wav_path.display()));
+        }
+        if convert {
+            let done = tokio::process::Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&wav_path)
+                .arg(&out_path)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+            let _ = std::fs::remove_file(&wav_path);
+            match done {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => return Response::err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                Err(e) => return Response::err(format!("ffmpeg failed: {e}")),
+            }
+        }
+        let (m, s) = ((secs / 60.0) as u64, (secs % 60.0) as u64);
+        Response::ok(format!("Wrote {} ({m} min {s:02} s of audio)", out_path.display())).with(serde_json::json!({"out": out, "seconds": secs.round(), "title": prep.title}))
     }
 
     async fn restart_at(self: &Arc<Self>, target: impl FnOnce(&Session, usize) -> usize) -> Response {
@@ -338,6 +588,11 @@ impl Daemon {
             "sentence": sent,
             "word": word,
             "offline_reason": s.prepared.local_reason,
+            "target": s.prepared.doc_target,
+            "page": books::page_at(&s.prepared.pages, off),
+            "pages": s.prepared.pages.len(),
+            "pages_exact": s.prepared.pages_exact,
+            "page_range": books::page_range(&s.prepared.pages),
             "error": p.error,
             "info": common,
         }))
@@ -396,7 +651,7 @@ impl Daemon {
         *self.last_capture.lock().unwrap() = Some((c.text.clone(), Instant::now()));
         let profile = c.profile();
         let title = title_of(&c.text);
-        let prep = self.prepare(&c.text, profile, title, c.strategy.clone(), c.app.clone(), None, cfg.cache.cache_hotkey_reads);
+        let prep = self.prepare(&c.text, profile, title, Origin::capture(&c), None, cfg.cache.cache_hotkey_reads);
         self.start(prep, 0).await
     }
 
@@ -410,7 +665,7 @@ impl Daemon {
         };
         let profile = c.profile();
         let title = title_of(&c.text);
-        let prep = self.prepare(&c.text, profile, title, c.strategy.clone(), c.app.clone(), None, cfg.cache.cache_hotkey_reads);
+        let prep = self.prepare(&c.text, profile, title, Origin::capture(&c), None, cfg.cache.cache_hotkey_reads);
         self.start(prep, 0).await
     }
 
@@ -418,11 +673,13 @@ impl Daemon {
         // Command name only: never log the text being read.
         tracing::debug!("request: {}", serde_json::to_value(&req).ok().and_then(|v| v["cmd"].as_str().map(String::from)).unwrap_or_default());
         match req {
-            Request::Say { text, profile, lang: _, local } => {
+            Request::Say { text, profile, lang, local, url } => {
                 let profile = profile.unwrap_or_else(|| text::guess_profile(&text));
                 let cfg = self.cfg();
                 let title = title_of(&text);
-                let mut prep = self.prepare(&text, profile, title, "cli".into(), String::new(), None, cfg.cache.cache_hotkey_reads);
+                let origin = Origin { source: if url.is_some() { "browser".into() } else { "cli".into() }, url, ..Default::default() };
+                let mut prep = self.prepare(&text, profile, title, origin, None, cfg.cache.cache_hotkey_reads);
+                prep.lang = lang.map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty());
                 if local {
                     prep.local_reason = Some("offline voice requested".into());
                 }
@@ -458,21 +715,51 @@ impl Daemon {
                     _ => self.read_cursor(&cfg).await,
                 }
             }
-            Request::Open { target, from_start } => {
+            Request::Open { target, from_start, page } => {
                 let cfg = self.cfg();
-                let doc = match docs::load(&target, &cfg.text.code_blocks).await {
+                let mut doc = match docs::load(&target, &cfg.text).await {
                     Ok(d) => d,
                     Err(e) => return Response::err(e.to_string()),
                 };
-                let offset = if from_start { 0 } else { load_positions().0.get(&doc.key).map(|p| p.offset).unwrap_or(0) };
-                let prep = self.prepare(&doc.text, doc.profile, doc.title, "document".into(), String::new(), Some(doc.key), true);
-                let resumed = offset > 0;
+                let saved = if from_start { 0 } else { saved_offset(&load_positions(), &doc.key, &target) };
+                let origin = Self::doc_origin("document", &target, &doc);
+                let labels = std::mem::take(&mut doc.pages);
+                let mut prep = self.prepare(&doc.text, doc.profile, doc.title, origin, Some((doc.key, target)), true);
+                (prep.pages, prep.pages_exact) = books::paginate(&prep.text, &prep.page_marks, &labels);
+                let (offset, note) = match page.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(want) => match books::page_offset(&prep.pages, want) {
+                        Ok(o) => (o, format!(" (from page {want}{})", if prep.pages_exact { "" } else { ", estimated" })),
+                        Err(e) => return Response::err(e),
+                    },
+                    None => {
+                        let o = saved.min(prep.text.len());
+                        (o, if o > 0 { " (resumed)".to_string() } else { String::new() })
+                    }
+                };
+                let (count, exact) = (prep.pages.len(), prep.pages_exact);
                 let mut r = self.start(prep, offset).await;
-                if resumed && r.ok {
-                    r.message.push_str(" (resumed)");
+                if r.ok {
+                    r.message.push_str(&note);
+                    r = r.with(serde_json::json!({"pages": count, "pages_exact": exact}));
                 }
                 r
             }
+            Request::Recent => {
+                let mut list: Vec<Position> = load_positions().0.into_values().filter(|p| p.target.is_some()).collect();
+                list.sort_by_key(|p| std::cmp::Reverse(p.updated));
+                // Positions written before one-per-document was enforced: keep the newest.
+                let mut seen = std::collections::HashSet::new();
+                list.retain(|p| seen.insert(p.target.clone()));
+                let rows: Vec<_> = list
+                    .iter()
+                    .map(|p| {
+                        let percent = if p.len > 0 { (p.offset as f64 * 100.0 / p.len as f64).round().min(100.0) } else { 0.0 };
+                        serde_json::json!({"title": p.title, "target": p.target, "percent": percent, "updated": p.updated})
+                    })
+                    .collect();
+                Response::ok(format!("{} recent document{}", rows.len(), if rows.len() == 1 { "" } else { "s" })).with(serde_json::Value::Array(rows))
+            }
+            Request::Export { target, out, rate } => self.export(&target, &out, rate).await,
             Request::Pause => {
                 let g = self.session.lock().await;
                 match g.as_ref() {
@@ -568,6 +855,7 @@ impl Daemon {
             Request::Reload => match Config::load() {
                 Ok(c) => {
                     *self.rate.lock().unwrap() = c.voice.rate;
+                    self.router.apply(&c);
                     *self.cfg.write().unwrap() = c;
                     Response::ok("Configuration reloaded")
                 }
@@ -583,6 +871,7 @@ impl Daemon {
                             return Response::err(format!("could not save configuration: {e}"));
                         }
                         *self.rate.lock().unwrap() = c.voice.rate;
+                        self.router.apply(&c);
                         *self.cfg.write().unwrap() = c.clone();
                         Response::ok("Settings saved").with(serde_json::to_value(c).unwrap_or_default())
                     }
@@ -604,7 +893,6 @@ impl Daemon {
 
 pub async fn run() -> anyhow::Result<()> {
     let cfg = Config::load()?;
-    let idle = Duration::from_secs(cfg.local.idle_unload_minutes * 60);
     let daemon = Daemon::new(cfg);
     let path = socket_path();
     if path.exists() {
@@ -648,6 +936,8 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
+            // Read each time, so a changed setting applies without a restart.
+            let idle = Duration::from_secs(d.cfg().local.idle_unload_minutes * 60);
             d.router.kokoro.unload_if_idle(idle).await;
             d.router.piper.unload_if_idle(idle).await;
         }
@@ -655,14 +945,34 @@ pub async fn run() -> anyhow::Result<()> {
 
     let d = daemon.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        // SIGTERM is what systemd and logout send; Ctrl+C is SIGINT. Both save the reading
+        // position and remove the socket.
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
         d.stop_session().await;
         let _ = std::fs::remove_file(socket_path());
         std::process::exit(0);
     });
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        // A failed accept (out of file descriptors, say) must not end the daemon.
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                tracing::warn!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         let d = daemon.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
@@ -677,5 +987,109 @@ pub async fn run() -> anyhow::Result<()> {
                 let _ = w.write_all(&out).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_windows_by_title() {
+        assert!(is_private_window("Firefox", "Example Domain — Mozilla Firefox Private Browsing"));
+        assert!(is_private_window("Google Chrome", "New Tab - Google Chrome (Incognito)"));
+        assert!(is_private_window("Microsoft Edge", "News - Microsoft Edge [InPrivate]"));
+        assert!(is_private_window("Tor Browser", "About Tor"));
+        assert!(!is_private_window("Firefox", "Private equity explained — Mozilla Firefox"));
+        assert!(!is_private_window("Firefox", "How incognito mode works — Mozilla Firefox"));
+        assert!(!is_private_window("", ""));
+    }
+
+    #[test]
+    fn deny_domains_cover_subdomains_only() {
+        let deny = vec!["example.com".to_string(), "*.bank.test".to_string(), " ".to_string()];
+        assert_eq!(denied_domain(&deny, "https://mail.example.com/inbox?x=1").as_deref(), Some("example.com"));
+        assert_eq!(denied_domain(&deny, "https://www.example.com:8443/").as_deref(), Some("example.com"));
+        assert_eq!(denied_domain(&deny, "http://my.bank.test/").as_deref(), Some("bank.test"));
+        assert_eq!(denied_domain(&deny, "https://notexample.com/"), None);
+        assert_eq!(denied_domain(&deny, "https://example.com.evil.org/"), None);
+        assert_eq!(denied_domain(&deny, "not a url"), None);
+    }
+
+    #[test]
+    fn privacy_reasons() {
+        let mut cfg = Config::default();
+        cfg.privacy.deny_domains = vec!["example.com".into()];
+        let web = Origin { source: "browser".into(), url: Some("https://example.com/a".into()), ..Default::default() };
+        assert!(local_reason(&cfg, Profile::Plain, &web).unwrap().contains("example.com"));
+        let private = Origin { source: "atspi".into(), app: "Firefox".into(), window: "x — Mozilla Firefox Private Browsing".into(), ..Default::default() };
+        assert_eq!(local_reason(&cfg, Profile::Plain, &private).as_deref(), Some("private browsing window"));
+        let plain = Origin { source: "atspi".into(), app: "Firefox".into(), window: "x — Mozilla Firefox".into(), ..Default::default() };
+        assert_eq!(local_reason(&cfg, Profile::Plain, &plain), None);
+        let vault = Origin { app: "KeePassXC".into(), ..Origin::of("atspi") };
+        assert!(local_reason(&cfg, Profile::Plain, &vault).unwrap().contains("deny-list"));
+    }
+
+    #[test]
+    fn deny_entries_match_in_any_written_form() {
+        let deny = |e: &str| vec![e.to_string()];
+        for e in ["mybank.com", "https://mybank.com", "mybank.com/", "mybank.com:443", "https://www.MyBank.com/login?x=1", "*.mybank.com", "mybank.com."] {
+            assert_eq!(denied_domain(&deny(e), "https://mail.mybank.com/inbox").as_deref(), Some("mybank.com"), "{e}");
+            assert!(denied_domain(&deny(e), "https://www.mybank.com.:8443/").is_some(), "{e}");
+        }
+        assert!(denied_domain(&deny("bücher.de"), "https://xn--bcher-kva.de/").is_some());
+        assert!(denied_domain(&deny("xn--bcher-kva.de"), "https://bücher.de/").is_some());
+        assert!(denied_domain(&deny("mybank.com"), "https://notmybank.com/").is_none());
+        assert!(denied_domain(&deny(" "), "https://mybank.com/").is_none());
+    }
+
+    #[test]
+    fn a_redirect_to_a_denied_site_keeps_the_text_local() {
+        let mut cfg = Config::default();
+        cfg.privacy.deny_domains = vec!["mybank.com".into()];
+        let o = Origin { url: Some("https://t.co/abc".into()), fetched_url: Some("https://mybank.com/statement".into()), ..Origin::of("document") };
+        assert!(local_reason(&cfg, Profile::Plain, &o).is_some());
+    }
+
+    #[test]
+    fn a_changed_document_resumes_from_its_last_position() {
+        let pos = |offset, updated, target: &str| Position { offset, title: "t".into(), updated, target: Some(target.into()), len: 100 };
+        let mut p = Positions::default();
+        p.0.insert("old".into(), pos(10, 1, "https://news.example/a"));
+        p.0.insert("newer".into(), pos(40, 2, "https://news.example/a"));
+        p.0.insert("other".into(), pos(70, 3, "/home/x/b.md"));
+        assert_eq!(saved_offset(&p, "newer", "https://news.example/a"), 40);
+        assert_eq!(saved_offset(&p, "changed", "https://news.example/a"), 40);
+        assert_eq!(saved_offset(&p, "changed", "/home/x/c.md"), 0);
+    }
+
+    #[test]
+    fn old_positions_are_dropped_first() {
+        let mut p = Positions::default();
+        for i in 0..(MAX_POSITIONS + 5) {
+            p.0.insert(format!("k{i}"), Position { offset: 1, title: String::new(), updated: i as i64, target: None, len: 10 });
+        }
+        prune_positions(&mut p);
+        assert_eq!(p.0.len(), MAX_POSITIONS);
+        assert!(!p.0.contains_key("k0") && !p.0.contains_key("k4") && p.0.contains_key("k5"));
+    }
+
+    #[test]
+    fn positions_from_older_versions_still_load() {
+        let p: Positions = serde_json::from_str(r#"{"abc": {"offset": 12, "title": "Book", "updated": 5}}"#).unwrap();
+        assert_eq!((p.0["abc"].offset, p.0["abc"].len, p.0["abc"].target.clone()), (12, 0, None));
+    }
+
+    #[test]
+    fn pieces_cover_text_from_the_start_sentence() {
+        let cfg = Config::default();
+        let text = "One two three. Four five six.\n\nSeven eight. Nine ten.";
+        let s = segment::sentences(text);
+        let all = pieces_from(text, &s, 0, &cfg);
+        assert_eq!(all.first().unwrap().0, 0);
+        assert_eq!(all.last().unwrap().1, text.len());
+        assert!(all.last().unwrap().2);
+        let later = pieces_from(text, &s, 2, &cfg);
+        assert_eq!(&text[later[0].0..later[0].0 + 5], "Seven");
     }
 }

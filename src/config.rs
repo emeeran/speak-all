@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct Config {
     pub voice: VoiceCfg,
     pub routing: RoutingCfg,
@@ -124,6 +125,9 @@ pub struct TextCfg {
     pub urls: String,
     pub code_blocks: String,
     pub skip_citations: bool,
+    /// Books start at chapter 1 (after the title and author), skipping the cover, copyright,
+    /// contents, dedication, foreword and the like.
+    pub skip_front_matter: bool,
     /// Pronunciation fixes: word or phrase -> replacement (PRD N-8).
     pub lexicon: BTreeMap<String, String>,
 }
@@ -160,23 +164,6 @@ pub struct CacheCfg {
     pub cache_hotkey_reads: bool,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            voice: VoiceCfg::default(),
-            routing: RoutingCfg::default(),
-            edge: EdgeCfg::default(),
-            gtts: GttsCfg::default(),
-            local: LocalCfg::default(),
-            privacy: PrivacyCfg::default(),
-            text: TextCfg::default(),
-            terminal: TerminalCfg::default(),
-            capture: CaptureCfg::default(),
-            cache: CacheCfg::default(),
-            hotkeys: HotkeysCfg::default(),
-        }
-    }
-}
 
 impl Default for VoiceCfg {
     fn default() -> Self {
@@ -298,6 +285,7 @@ impl Default for TextCfg {
             urls: "domain-only".into(),
             code_blocks: "announce".into(),
             skip_citations: true,
+            skip_front_matter: true,
             lexicon: BTreeMap::new(),
         }
     }

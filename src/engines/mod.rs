@@ -121,6 +121,9 @@ pub enum EngineError {
     Transient(String),
     /// Engine not installed or language not supported.
     Unavailable(String),
+    /// The engine works but produced nothing for this particular text (for example a voice
+    /// that cannot speak its script). Says nothing about the engine's health.
+    Rejected(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -129,6 +132,7 @@ impl std::fmt::Display for EngineError {
             EngineError::Blocked(s) => write!(f, "blocked: {s}"),
             EngineError::Transient(s) => write!(f, "transient: {s}"),
             EngineError::Unavailable(s) => write!(f, "unavailable: {s}"),
+            EngineError::Rejected(s) => write!(f, "rejected: {s}"),
         }
     }
 }

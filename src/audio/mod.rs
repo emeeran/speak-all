@@ -3,6 +3,7 @@
 pub mod decode;
 pub mod player;
 pub mod stretch;
+pub mod wav;
 
 use crate::engines::SAMPLE_RATE;
 

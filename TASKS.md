@@ -31,7 +31,9 @@ A working core MVP exists (`cargo build --release`, 6.9 MB binary, ~12 MB daemon
 | M2-07 | done | pulldown-cmark; "Code block, N lines" default (headless, no reader UI) |
 | M4-05 | done | [text.lexicon] in config, applied before all engines |
 | M4-15 | done | README states Edge/gTTS are unofficial with offline fallback |
-| M0-01 | partial | single crate (not a workspace); no CI yet |
+| B-01 | partial | `speak-all export <doc> <out>`: WAV directly, MP3/Ogg/Opus/M4A/FLAC through ffmpeg; no chapters, runs in the foreground |
+| B-04 | partial | DOCX and ODT added (main text; no footnotes, headers or tables layout); FB2 and CBZ open |
+| M0-01 | partial | workspace of two crates (core + GUI); CI builds, tests and lints the core (`.github/workflows/ci.yml`); no release job yet |
 | M0-08 | partial | capture-probe exists; Wayland PRIMARY verified live; AT-SPI/kitty/WezTerm/tmux not verified |
 | M1-01 | partial | daemon, logging, config loader; `speak-all reload` instead of file-watch hot reload |
 | M1-02 | partial | .service unit + CLI auto-spawns daemon; no socket activation/idle-exit |

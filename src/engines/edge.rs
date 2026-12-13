@@ -2,7 +2,7 @@
 //! unofficial WebSocket protocol, as used by open-source clients (edge-tts, msedge-tts).
 //! Unofficial and proprietary: the router always keeps a local fallback.
 
-use super::{align_words, EngineError, Speech};
+use super::{align_words, EngineError, Speech, WordTiming};
 use crate::audio::decode::decode_mp3;
 use crate::config::EdgeCfg;
 use futures_util::{SinkExt, StreamExt};
@@ -26,7 +26,7 @@ pub struct EdgeEngine {
     consts: Mutex<Constants>,
     /// Clock skew learned from server `Date` headers after a 403 (seconds).
     skew: Mutex<f64>,
-    format: String,
+    format: Mutex<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,10 +74,18 @@ impl EdgeEngine {
             token: cfg.trusted_client_token.clone().unwrap_or_else(|| DEFAULT_TOKEN.into()),
             chromium: cfg.chromium_version.clone().unwrap_or_else(|| DEFAULT_CHROMIUM.into()),
         };
-        Self { consts: Mutex::new(consts), skew: Mutex::new(0.0), format: cfg.output_format.clone() }
+        Self { consts: Mutex::new(consts), skew: Mutex::new(0.0), format: Mutex::new(cfg.output_format.clone()) }
     }
 
-    #[allow(dead_code)] // signed remote-constants updater is not implemented yet (TASKS M1)
+    /// Apply changed settings (token, browser version, audio format) without a restart.
+    pub fn apply(&self, cfg: &EdgeCfg) {
+        self.set_constants(Constants {
+            token: cfg.trusted_client_token.clone().unwrap_or_else(|| DEFAULT_TOKEN.into()),
+            chromium: cfg.chromium_version.clone().unwrap_or_else(|| DEFAULT_CHROMIUM.into()),
+        });
+        *self.format.lock().unwrap() = cfg.output_format.clone();
+    }
+
     pub fn set_constants(&self, c: Constants) {
         *self.consts.lock().unwrap() = c;
     }
@@ -108,14 +116,22 @@ impl EdgeEngine {
     }
 
     /// Synthesize one chunk. `rate_pct` is the native rate change (e.g. +25).
+    #[allow(dead_code)] // the router uses `synthesize_mp3` so it can cache the compact MP3
     pub async fn synthesize(&self, text: &str, voice: &str, rate_pct: i32, timeout: Duration) -> Result<Speech, EngineError> {
+        let (mp3, words) = self.synthesize_mp3(text, voice, rate_pct, timeout).await?;
+        let samples = decode_mp3(&mp3).map_err(|e| EngineError::Transient(format!("edge decode: {e}")))?;
+        Ok(Speech::Pcm { samples, words })
+    }
+
+    /// Synthesize one chunk and return the MP3 as received, with word timings.
+    pub async fn synthesize_mp3(&self, text: &str, voice: &str, rate_pct: i32, timeout: Duration) -> Result<(Vec<u8>, Vec<WordTiming>), EngineError> {
         match tokio::time::timeout(timeout, self.synthesize_inner(text, voice, rate_pct, true)).await {
             Ok(r) => r,
             Err(_) => Err(EngineError::Transient("edge: timed out".into())),
         }
     }
 
-    async fn synthesize_inner(&self, text: &str, voice: &str, rate_pct: i32, retry: bool) -> Result<Speech, EngineError> {
+    async fn synthesize_inner(&self, text: &str, voice: &str, rate_pct: i32, retry: bool) -> Result<(Vec<u8>, Vec<WordTiming>), EngineError> {
         let c = self.consts.lock().unwrap().clone();
         let url = format!(
             "wss://{BASE}/edge/v1?TrustedClientToken={}&ConnectionId={}&Sec-MS-GEC={}&Sec-MS-GEC-Version=2-{}",
@@ -156,7 +172,7 @@ impl EdgeEngine {
         let config = format!(
             "X-Timestamp:{ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n\
              {{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"true\"}},\"outputFormat\":\"{}\"}}}}}}}}",
-            self.format
+            self.format.lock().unwrap()
         );
         let ssml = format!(
             "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='{}'><prosody pitch='+0Hz' rate='{:+}%' volume='+0%'>{}</prosody></voice></speak>",
@@ -167,8 +183,8 @@ impl EdgeEngine {
         let req_id = uuid::Uuid::new_v4().simple().to_string();
         let ssml_msg = format!("X-RequestId:{req_id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}Z\r\nPath:ssml\r\n\r\n{ssml}");
         let send = async {
-            ws.send(Message::Text(config.into())).await?;
-            ws.send(Message::Text(ssml_msg.into())).await
+            ws.send(Message::Text(config)).await?;
+            ws.send(Message::Text(ssml_msg)).await
         };
         send.await.map_err(|e| EngineError::Transient(format!("edge send: {e}")))?;
 
@@ -210,10 +226,12 @@ impl EdgeEngine {
         }
         let _ = ws.close(None).await;
         if mp3.is_empty() {
-            return Err(EngineError::Blocked("edge returned no audio".into()));
+            // Usually about the text or the voice (a voice that cannot speak this script, say),
+            // so one of these does not open the circuit breaker; the router opens it when
+            // several different texts in a row get no audio (a quiet block or a bad format).
+            return Err(EngineError::Rejected("edge returned no audio for this text".into()));
         }
-        let samples = decode_mp3(&mp3).map_err(|e| EngineError::Transient(format!("edge decode: {e}")))?;
-        Ok(Speech::Pcm { words: align_words(text, &words), samples })
+        Ok((mp3, align_words(text, &words)))
     }
 
     pub async fn list_voices(&self) -> anyhow::Result<Vec<VoiceInfo>> {

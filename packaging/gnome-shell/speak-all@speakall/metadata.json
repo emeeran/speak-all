@@ -1,0 +1,7 @@
+{
+  "uuid": "speak-all@speakall",
+  "name": "Speak All menu",
+  "description": "The Speak All menu at the mouse pointer: Speak selected, Speak from cursor. Opened by Speak All's shortcut or mouse button.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1
+}

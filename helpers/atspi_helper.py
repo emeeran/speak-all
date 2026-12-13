@@ -199,31 +199,41 @@ def app_name(app):
         return ""
 
 
+def win_title(win):
+    try:
+        return win.get_name() or ""
+    except Exception:
+        return ""
+
+
 def cmd_selection():
     app, win = active_window()
     if win is None:
         out(error="no active window")
+    # The title marks private browser windows ("… (Incognito)"): every answer carries it, so
+    # text from those windows stays on this computer whichever capture path finds it.
+    title = win_title(win)
     if is_webkit_app(app):
         # Not "no selection": the caller falls back to the PRIMARY selection.
-        out(ok=False, app=app_name(app), role="", error="webkit-app")
+        out(ok=False, app=app_name(app), role="", error="webkit-app", title=title)
     focused = find_focused(win)
     if focused is not None:
         s = selection_in(focused)
         if s.strip():
-            out(ok=True, app=app_name(app), role=role(focused), text=s)
+            out(ok=True, app=app_name(app), role=role(focused), text=s, title=title)
     # Browsers and documents: the selection may live in a non-focused node.
     for o in walk(win):
         s = selection_in(o)
         if s.strip():
-            out(ok=True, app=app_name(app), role=role(o), text=s)
+            out(ok=True, app=app_name(app), role=role(o), text=s, title=title)
     # "no selection" is definite only when AT-SPI can see into the app: some element in it
     # has focus. A WebKit/Electron page whose content isn't exposed shows only the window
     # frame, and then the PRIMARY selection is the only way to see what is selected.
     # A focused placeholder with no text and no children (WebKitGTK's view when the page
     # isn't exposed) doesn't count: it can't show a selection either.
     if focused is None or (text_iface(focused) is None and not children(focused)):
-        out(ok=False, app=app_name(app), role=role(focused) if focused is not None else "", error="a11y-disabled")
-    out(ok=False, app=app_name(app), role=role(focused), error="no selection")
+        out(ok=False, app=app_name(app), role=role(focused) if focused is not None else "", error="a11y-disabled", title=title)
+    out(ok=False, app=app_name(app), role=role(focused), error="no selection", title=title)
 
 
 def a11y_enabled():
@@ -274,11 +284,7 @@ def cmd_cursor():
     whole = full_text(node)
     parts = [whole[len(full_text(node, end=caret)):]]
     total = len(parts[0])
-    title = ""
-    try:
-        title = win.get_name() or ""
-    except Exception:
-        pass
+    title = win_title(win)
     if r == "terminal":
         out(ok=bool(parts[0].strip()), app=app_name(app), role=r, text=parts[0], title=title)
     # In an editable text box (an editor, Obsidian's note, a form field) the end of the text

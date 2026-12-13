@@ -15,9 +15,12 @@ cargo build --release --manifest-path "$SRC/Cargo.toml"
 
 mkdir -p "$BIN" "$DATA/helpers" "$DATA/scripts"
 install -m 0755 "$SRC/target/release/speak-all" "$BIN/speak-all"
-install -m 0644 "$SRC/helpers/atspi_helper.py" "$SRC/helpers/kokoro_helper.py" "$DATA/helpers/"
+install -m 0644 "$SRC/helpers/atspi_helper.py" "$SRC/helpers/kokoro_helper.py" "$SRC/helpers/piper_helper.py" "$DATA/helpers/"
 install -m 0755 "$SRC/scripts/install-local-voice.sh" "$DATA/scripts/"
 install -m 0644 "$SRC/README.md" "$DATA/README.md"
+# Chrome extension, for "Load unpacked" (chrome://extensions, Developer mode).
+mkdir -p "$DATA/chrome-extension"
+install -m 0644 "$SRC"/extensions/chrome/* "$DATA/chrome-extension/"
 echo "Installed $BIN/speak-all"
 
 if [ "$SERVICE" = 1 ] && command -v systemctl >/dev/null; then
@@ -33,3 +36,4 @@ echo
 "$BIN/speak-all" doctor || true
 echo
 echo "Next: run 'speak-all setup' (online-voice consent, offline voice, keyboard shortcuts)."
+echo "Chrome right-click menu: load $DATA/chrome-extension as an unpacked extension."

@@ -1,5 +1,5 @@
-// Speak All window: full-page layout with a left navigation column (LifeLogr style).
-// Every action goes to the speak-all daemon through the Tauri `daemon` command.
+// Speak All window: one main screen (player, read actions, books to continue) and one
+// Settings panel. Every action goes to the speak-all daemon through the Tauri `daemon` command.
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
 const $ = (id) => document.getElementById(id);
@@ -8,103 +8,94 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 let status = null;
 let config = null;
 let voices = [];
+let rate = 1;
 let rateHold = 0;
 
-// ════════════════════════════════════════════════════════════ navigation
-const PAGES = [
-  { id: "now", label: "Now Playing", icon: "now", desc: "What is being read, with playback controls" },
-  { id: "read", label: "Read", icon: "read", desc: "Selections, documents, web pages and text" },
-  { id: "voice", label: "Voice", icon: "voice", desc: "How Speak All sounds, online and offline" },
-  { id: "privacy", label: "Privacy", icon: "privacy", desc: "Choose what may leave this computer" },
-  { id: "shortcuts", label: "Shortcuts", icon: "keys", desc: "Keys that work in any app" },
-  { id: "general", label: "General", icon: "system", desc: "Appearance, startup and diagnostics" },
+// ════════════════════════════════════════════════════════════ views
+const SECTIONS = [
+  { key: "voice", label: "Voice", kw: "voice edge neural language accent multilingual preview microsoft detect automatic offline local kokoro piper engine install download model" },
+  { key: "books", label: "Books", kw: "book books epub mobi pdf chapter front matter title author cover contents skip" },
+  { key: "privacy", label: "Privacy", kw: "privacy online consent microsoft google gtts cloud local only private terminal secrets password sites domains deny leaves" },
+  { key: "shortcuts", label: "Shortcuts & menus", kw: "shortcut hotkey keyboard keys register gnome change assign conflict menu pointer mouse button side thumb input remapper chrome browser extension right click context accessibility electron obsidian vscode cursor" },
+  { key: "appearance", label: "Appearance & startup", kw: "theme dark light sepia grey gray appearance text size highlight start login autostart boot minimized tray hidden background" },
+  { key: "about", label: "About", kw: "about version licence license diagnostics doctor check logs engines breaker status" },
 ];
 
-// Search index: which page/section a query should jump to.
-const INDEX = [
-  ["now", "speed", "Speed", "speed rate faster slower playback"],
-  ["now", "speed", "Volume", "volume loud quiet"],
-  ["now", null, "Now playing", "now playing current sentence progress pause resume stop skip"],
-  ["read", "capture", "Read selection", "selection selected highlight terminal cursor capture window"],
-  ["read", "documents", "Documents", "open file pdf epub mobi azw3 markdown md txt html document book resume"],
-  ["read", "documents", "Web page", "url web page article link website"],
-  ["read", "text", "Text", "type paste text speak"],
-  ["voice", "online-voice", "Online voice", "voice edge neural language accent multilingual preview microsoft detect automatic"],
-  ["voice", "offline-voice", "Offline voice", "offline local provider kokoro piper engine tts voice install download preview model"],
-  ["privacy", "online", "Online voices", "online consent microsoft google gtts cloud local only private terminal"],
-  ["privacy", "leaves", "What leaves this computer", "privacy secrets password data leaves send"],
-  ["general", "theme", "Appearance", "theme dark light sepia grey gray appearance text size highlight"],
-  ["shortcuts", "global-keys", "Global shortcuts", "shortcut hotkey keyboard keys register gnome change assign conflict screen reader"],
-  ["shortcuts", "cursor-tips", "Reading from the cursor", "cursor caret accessibility electron obsidian vscode chrome terminal"],
-  ["shortcuts", "right-click", "Right-click menus", "right click context menu chrome browser extension mouse button side thumb input remapper files"],
-  ["general", "startup", "Startup", "start login autostart boot minimized tray hidden background"],
-  ["general", "diagnostics", "Diagnostics", "diagnostics doctor check logs engines breaker status"],
-  ["general", "licences", "About", "about version licence license"],
-].map(([page, key, label, kw]) => ({ page, key, label, kw: (label + " " + kw).toLowerCase() }));
-
 const nav = $("nav");
-nav.innerHTML = PAGES.map(
-  (p) => `<button data-page="${p.id}"><svg class="i"><use href="#i-${p.icon}"/></svg>${esc(p.label)}${p.id === "now" ? '<span class="live" id="livedot" hidden></span>' : ""}</button>`
-).join("");
+nav.innerHTML = SECTIONS.map((s) => `<button data-key="${s.key}">${esc(s.label)}</button>`).join("");
 
-function showPage(id, { focusKey = null } = {}) {
-  id = { keys: "shortcuts", appearance: "general", system: "general", about: "general" }[id] || id;
-  if (!PAGES.some((p) => p.id === id)) id = "now";
-  const page = PAGES.find((p) => p.id === id);
-  nav.querySelectorAll("button").forEach((b) => (b.dataset.page === id ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
-  document.querySelectorAll(".page").forEach((el) => (el.hidden = el.dataset.page !== id));
-  $("pagetitle").textContent = page.label;
-  $("pagedesc").textContent = page.desc;
-  $("body").scrollTop = 0;
-  localStorage.setItem("speakall-page", id);
-  if (id === "voice") loadVoices();
-  if (id === "privacy") loadConfig();
-  if (id === "general") refreshStatus().then(renderBreakers);
-  if (id === "shortcuts") loadHotkeys();
-  if (focusKey) {
-    const el = document.querySelector(`.page[data-page="${id}"] [data-key="${focusKey}"]`);
-    if (el) {
-      if (el.tagName === "DETAILS") el.open = true;
-      el.scrollIntoView({ block: "center" });
-      el.classList.remove("pulse");
-      void el.offsetWidth;
-      el.classList.add("pulse");
-    }
-  }
+function sectionEl(key) {
+  return document.querySelector(`#settingsview .sec[data-key="${key}"]`);
 }
+
+function openSettings(key = null) {
+  $("mainview").hidden = true;
+  $("settingsview").hidden = false;
+  $("opensettings").hidden = true;
+  loadConfig();
+  loadVoices();
+  loadHotkeys();
+  pointerMenuState();
+  refreshStatus().then(renderBreakers);
+  if (key) jumpTo(key);
+  else $("body").scrollTop = 0;
+}
+
+function closeSettings() {
+  $("settingsview").hidden = true;
+  $("mainview").hidden = false;
+  $("opensettings").hidden = false;
+  clearSearch();
+  loadRecent();
+}
+
+function jumpTo(key) {
+  const el = sectionEl(key);
+  if (!el) return;
+  for (const d of el.querySelectorAll("details")) if (key === "about") d.open = true;
+  el.scrollIntoView({ block: "start" });
+  el.classList.remove("pulse");
+  void el.offsetWidth;
+  el.classList.add("pulse");
+}
+
+$("opensettings").addEventListener("click", () => openSettings());
+$("back").addEventListener("click", closeSettings);
+$("minititle").addEventListener("click", closeSettings);
 nav.addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-page]");
-  if (b) showPage(b.dataset.page);
+  const b = e.target.closest("button[data-key]");
+  if (b) jumpTo(b.dataset.key);
 });
 document.addEventListener("click", (e) => {
   const g = e.target.closest("[data-goto]");
   if (g) {
     e.preventDefault();
-    showPage(g.dataset.goto);
+    openSettings(g.dataset.goto);
   }
 });
 
-// Search: filter the nav; Enter jumps to the best match and pulses it.
+// Search: show only the sections that match.
 function matches(q) {
   const words = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  return words.length ? INDEX.filter((e) => words.every((w) => e.kw.includes(w))) : null;
+  return words.length ? SECTIONS.filter((s) => words.every((w) => (s.label + " " + s.kw).toLowerCase().includes(w))) : null;
 }
 $("search").addEventListener("input", () => {
   const q = $("search").value;
   const m = matches(q);
   $("searchclear").hidden = !q;
-  $("searchhint").hidden = !m || !m.length;
-  const pages = m ? new Set(m.map((e) => e.page)) : null;
-  nav.querySelectorAll("button").forEach((b) => (b.hidden = pages ? !pages.has(b.dataset.page) : false));
-  $("nomatch").hidden = !(pages && pages.size === 0);
+  const keys = m ? new Set(m.map((s) => s.key)) : null;
+  for (const s of SECTIONS) {
+    sectionEl(s.key).hidden = keys ? !keys.has(s.key) : false;
+    nav.querySelector(`[data-key="${s.key}"]`).hidden = keys ? !keys.has(s.key) : false;
+    if (keys && keys.has(s.key)) for (const d of sectionEl(s.key).querySelectorAll("details")) d.open = s.key === "about";
+  }
+  $("nomatch").hidden = !(keys && keys.size === 0);
 });
 $("search").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    const m = matches($("search").value);
-    if (m && m.length) showPage(m[0].page, { focusKey: m[0].key });
-  } else if (e.key === "Escape") {
-    clearSearch();
-    $("search").blur();
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    if ($("search").value) clearSearch();
+    else $("search").blur();
   }
 });
 function clearSearch() {
@@ -167,8 +158,8 @@ function setPlayIcon(btn, state) {
   }
 }
 function setRate(r) {
-  $("rate").value = r;
-  $("rateval").textContent = Number(r).toFixed(2) + "×";
+  rate = Number(r) || 1;
+  $("rateval").textContent = rate.toFixed(2) + "×";
 }
 
 function render(s) {
@@ -189,7 +180,6 @@ function render(s) {
   $("state").textContent = state;
   $("state").className = "chip " + state;
   $("ministate").className = "dot " + state;
-  $("livedot").hidden = state !== "playing";
   setPlayIcon($("play"), state);
   setPlayIcon($("miniplay"), state);
 
@@ -199,6 +189,7 @@ function render(s) {
     $("pct").textContent = "";
     $("engine").textContent = "";
     $("pos").textContent = "";
+    $("pagebtn").hidden = true;
     return;
   }
   $("title").textContent = d.title || "";
@@ -217,7 +208,15 @@ function render(s) {
   $("engine").textContent = d.engine
     ? `${remote ? "☁ Online" : "⌂ Offline"} · ${vname || d.engine}${d.offline_reason ? " · " + d.offline_reason : ""}`
     : "Preparing…";
-  $("pos").textContent = d.sentence_count ? `Sentence ${d.sentence_index + 1} of ${d.sentence_count}` : "";
+  // Documents show their page (a button to go to another); other text its sentence.
+  const paged = d.target && d.page && d.pages > 1;
+  $("pagebtn").hidden = !paged;
+  if (paged) {
+    $("pagebtn").textContent = `Page ${d.page}${d.page_range ? " of " + d.page_range.split("–")[1] : ""}${d.pages_exact ? "" : " (est.)"}`;
+    $("pos").textContent = "";
+  } else {
+    $("pos").textContent = d.sentence_count ? `Sentence ${d.sentence_index + 1} of ${d.sentence_count}` : "";
+  }
   if (d.error) toast(d.error, "error", "play");
 }
 
@@ -225,6 +224,10 @@ async function poll() {
   const s = await send({ cmd: "status" });
   if (s.ok) render(s);
   setTimeout(poll, document.hidden ? 2000 : 400);
+}
+async function refreshStatus() {
+  const s = await send({ cmd: "status" });
+  if (s.ok) render(s);
 }
 
 document.addEventListener("click", (e) => {
@@ -234,13 +237,11 @@ document.addEventListener("click", (e) => {
 function playPause() {
   const st = status?.data?.state;
   if (st === "playing" || st === "paused") return send({ cmd: "toggle" });
-  if ($("text").value.trim()) return say();
-  toast("Nothing to play yet: read a selection, open a file or type some text", "info");
-  showPage("read");
+  if ($("text").value.trim()) return readBox();
+  toast("Nothing to play yet: read a selection, open a book or paste some text", "info");
 }
 $("play").addEventListener("click", playPause);
 $("miniplay").addEventListener("click", playPause);
-$("minititle").addEventListener("click", () => showPage("now"));
 
 let rateTimer;
 function changeRate(r) {
@@ -250,12 +251,9 @@ function changeRate(r) {
   clearTimeout(rateTimer);
   rateTimer = setTimeout(() => send({ cmd: "set_rate", rate: r }), 250);
 }
-$("rate").addEventListener("input", () => {
-  rateHold = Date.now() + 1500;
-  $("rateval").textContent = Number($("rate").value).toFixed(2) + "×";
-});
-$("rate").addEventListener("change", () => changeRate(Number($("rate").value)));
-$("ratereset").addEventListener("click", () => changeRate(1));
+$("slower").addEventListener("click", () => changeRate(rate - 0.1));
+$("faster").addEventListener("click", () => changeRate(rate + 0.1));
+$("rateval").addEventListener("click", () => changeRate(1));
 $("volume").addEventListener("input", () => ($("volval").textContent = Math.round($("volume").value * 100) + "%"));
 $("volume").addEventListener("change", () => configure({ voice: { volume: Number($("volume").value) } }));
 
@@ -264,54 +262,103 @@ $("path").addEventListener("click", async () => {
   loadConfig();
 });
 
+// Go to page: in the book that is playing, or in a book from the list.
+let pageTarget = null;
+function askPage(target, title) {
+  pageTarget = target;
+  $("pageform").hidden = false;
+  $("pageform").querySelector("span").textContent = title ? `Go to page in ${title}` : "Go to page";
+  $("pageinput").value = "";
+  $("pageinput").focus();
+}
+function closePage() {
+  $("pageform").hidden = true;
+  pageTarget = null;
+}
+$("pagebtn").addEventListener("click", () => askPage(status?.data?.target, ""));
+$("pagecancel").addEventListener("click", closePage);
+$("pageform").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const page = $("pageinput").value.trim();
+  if (!page || !pageTarget) return;
+  const target = pageTarget;
+  busy($("pageform").querySelector("button"), async () => {
+    const r = await openTarget(target, { page });
+    if (r.ok) closePage();
+  });
+});
+$("pageinput").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    closePage();
+  }
+});
+
 document.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === "k") {
     e.preventDefault();
+    if ($("settingsview").hidden) openSettings();
     $("search").focus();
     $("search").select();
     return;
   }
-  if (e.target.matches("input, textarea, select")) {
-    if (e.target.id === "text" && e.key === "Enter" && e.ctrlKey) {
-      e.preventDefault();
-      say();
-    }
-    return;
+  if (mod && e.key === ",") {
+    e.preventDefault();
+    return $("settingsview").hidden ? openSettings() : closeSettings();
   }
-  const rate = () => Number($("rate").value) || 1;
+  if (e.target.matches("input, textarea, select")) return;
+  if (e.key === "Escape" && !$("settingsview").hidden) {
+    e.preventDefault();
+    return closeSettings();
+  }
   const keys = {
     " ": playPause,
     Escape: () => send({ cmd: "stop" }),
     ArrowRight: () => send(e.shiftKey ? { cmd: "seek_paragraph", paragraphs: 1 } : { cmd: "seek", sentences: 1 }),
     ArrowLeft: () => send(e.shiftKey ? { cmd: "seek_paragraph", paragraphs: -1 } : { cmd: "seek", sentences: -1 }),
-    "+": () => changeRate(rate() + 0.1),
-    "=": () => changeRate(rate() + 0.1),
-    "-": () => changeRate(rate() - 0.1),
+    "+": () => changeRate(rate + 0.1),
+    "=": () => changeRate(rate + 0.1),
+    "-": () => changeRate(rate - 0.1),
+    g: () => !$("pagebtn").hidden && $("pagebtn").click(),
   };
-  if (keys[e.key] && !e.ctrlKey && !e.altKey && !e.target.matches("button.toggle, .seg button")) {
+  if (keys[e.key] && !mod && !e.altKey && !e.target.matches("button.toggle, .seg button")) {
     e.preventDefault();
     keys[e.key]();
   }
 });
 
 // ════════════════════════════════════════════════════════════ read
-function say() {
+// One box: a web address opens the page, anything else is read as text.
+const isUrl = (t) => /^https?:\/\/\S+$/i.test(t);
+function readBox() {
   const text = $("text").value.trim();
-  if (!text) return toast("Type or paste some text first", "error");
-  showPage("now");
-  return send({ cmd: "say", text });
+  if (!text) return toast("Paste a web address or type some text first", "error");
+  return isUrl(text) ? openTarget(text) : send({ cmd: "say", text });
 }
-$("say").addEventListener("click", (e) => busy(e.currentTarget, say));
-$("text").addEventListener("input", () => {
-  const n = $("text").value.trim() ? $("text").value.trim().split(/\s+/).length : 0;
-  $("charcount").textContent = n ? `${n} word${n === 1 ? "" : "s"} · ~${Math.max(1, Math.round(n / 160))} min` : "";
+$("compose").addEventListener("submit", (e) => {
+  e.preventDefault();
+  busy($("say"), readBox);
 });
-$("selection").addEventListener("click", (e) =>
-  busy(e.currentTarget, async () => {
-    const r = await send({ cmd: "read_selection" });
-    if (r.ok) showPage("now");
-  })
-);
+function sizeBox() {
+  const t = $("text");
+  t.style.height = "auto";
+  t.style.height = Math.min(t.scrollHeight, 180) + "px";
+  const v = t.value.trim();
+  const n = v && !isUrl(v) ? v.split(/\s+/).length : 0;
+  $("charcount").textContent = n > 20 ? `${n} words · ~${Math.max(1, Math.round(n / 160))} min` : "";
+  $("say").textContent = isUrl(v) ? "Open page" : "Read";
+}
+$("text").addEventListener("input", sizeBox);
+$("text").addEventListener("keydown", (e) => {
+  // Enter reads; Shift+Enter starts a new line.
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("compose").requestSubmit();
+  }
+});
+
+$("selection").addEventListener("click", (e) => busy(e.currentTarget, () => send({ cmd: "read_selection" })));
 $("cursor").addEventListener("click", (e) =>
   busy(e.currentTarget, async () => {
     // Clicking here makes this window the active one, and its focused button has no text.
@@ -320,41 +367,63 @@ $("cursor").addEventListener("click", (e) =>
     await win.minimize();
     await new Promise((res) => setTimeout(res, 450));
     const r = await send({ cmd: "read_cursor" });
-    if (r.ok) {
-      showPage("now");
-    } else {
+    if (!r.ok) {
       await win.unminimize();
       await win.setFocus();
     }
   })
 );
-async function openTarget(target) {
+
+async function openTarget(target, { page = null, fromStart = false } = {}) {
   toast("Opening " + decodeURIComponent(target.split("/").pop() || target) + "…", "info");
-  const r = await send({ cmd: "open", target, from_start: $("fromstart").checked });
+  const r = await send({ cmd: "open", target, from_start: fromStart, page });
   if (r.ok) {
     toast(r.message, "success");
-    showPage("now");
+    closeSettings();
   }
   return r;
+}
+
+// Books and pages opened before, most recent first.
+async function loadRecent() {
+  const r = await send({ cmd: "recent" });
+  const rows = r.ok && Array.isArray(r.data) ? r.data.slice(0, 6) : [];
+  $("recentcard").hidden = rows.length === 0;
+  const list = $("recentlist");
+  list.replaceChildren();
+  for (const d of rows) {
+    const row = document.createElement("div");
+    row.className = "book";
+    const name = d.title || d.target;
+    const where = /^https?:/.test(d.target) ? new URL(d.target).hostname : d.target.split("/").pop();
+    row.innerHTML = `<div class="book-text"><b></b><small></small><div class="book-bar"><div></div></div></div>
+      <div class="book-btns"><button class="sbtn primary" data-a="resume"></button><button class="sbtn ghost" data-a="page" title="Start from a page">Page…</button><button class="sbtn ghost" data-a="start" title="Start from the beginning">Start over</button></div>`;
+    row.querySelector("b").textContent = name;
+    row.querySelector("small").textContent = `${d.percent > 0 ? d.percent + "% read · " : ""}${where}`;
+    row.querySelector("small").title = d.target;
+    row.querySelector(".book-bar div").style.width = (d.percent || 0) + "%";
+    row.querySelector('[data-a="resume"]').textContent = d.percent > 0 ? "Resume" : "Read";
+    row.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-a]");
+      if (!b) return;
+      if (b.dataset.a === "page") return askPage(d.target, name);
+      busy(b, () => openTarget(d.target, { fromStart: b.dataset.a === "start" }));
+    });
+    list.appendChild(row);
+  }
 }
 $("openfile").addEventListener("click", (e) =>
   busy(e.currentTarget, async () => {
     const path = await T.dialog.open({
       multiple: false,
       filters: [
-        { name: "Documents", extensions: ["pdf", "epub", "mobi", "azw3", "azw", "md", "markdown", "txt", "html", "htm"] },
+        { name: "Books and documents", extensions: ["pdf", "epub", "mobi", "azw3", "azw", "docx", "odt", "md", "markdown", "txt", "html", "htm"] },
         { name: "All files", extensions: ["*"] },
       ],
     });
     if (path) await openTarget(typeof path === "string" ? path : path.path);
   })
 );
-$("urlform").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const url = $("url").value.trim();
-  if (!/^https?:\/\//i.test(url)) return toast("Enter an address starting with https://", "error");
-  busy($("urlform").querySelector("button"), () => openTarget(url));
-});
 try {
   T.webview.getCurrentWebview().onDragDropEvent((ev) => {
     const p = ev.payload;
@@ -363,7 +432,50 @@ try {
   });
 } catch (_) { /* drag and drop unavailable */ }
 
+// Menu at the pointer (GNOME Shell extension).
+function renderPointerMenu(s) {
+  setToggle("pointermenu", s.enabled);
+  const el = $("pmstate");
+  if (!s.supported) {
+    el.textContent = "Needs GNOME · the Speak menu shortcut opens Speak All's own pop-up instead";
+    $("pointermenu").disabled = true;
+  } else if (s.active) el.textContent = "On · the Speak menu shortcut and mouse button open it where the mouse is";
+  else if (s.needs_relogin) el.textContent = "Log out and back in to start it (GNOME loads new extensions at log-in)";
+  else el.textContent = "The Speak menu opens where the mouse is, with Speak selected and Speak from cursor";
+}
+async function pointerMenuState() {
+  try { renderPointerMenu(await invoke("pointer_menu", { action: "status" })); } catch (_) {}
+}
+onToggle("pointermenu", async (on) => {
+  try {
+    const s = await invoke("pointer_menu", { action: on ? "enable" : "disable" });
+    renderPointerMenu(s);
+    toast(on ? (s.active ? "Menu at the pointer is on" : "Installed · log out and back in to start it") : "Menu at the pointer is off", "success");
+    return true;
+  } catch (e) {
+    toast(String(e), "error");
+    return false;
+  }
+});
+
 // ════════════════════════════════════════════════════════════ settings
+$("denyform").addEventListener("submit", (e) => {
+  e.preventDefault();
+  // "https://www.Bank.com:443/login" → "bank.com"; "bücher.de" → "xn--bcher-kva.de"
+  const host = (s) => {
+    s = s.trim().replace(/^\*\./, "");
+    if (!s) return "";
+    try {
+      return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`).hostname.replace(/\.$/, "").replace(/^www\./, "");
+    } catch (_) {
+      return "";
+    }
+  };
+  const sites = $("denydomains").value.split(/[\s,;]+/).map(host).filter(Boolean);
+  const unique = [...new Set(sites)];
+  $("denydomains").value = unique.join(", ");
+  configure({ privacy: { deny_domains: unique } });
+});
 async function configure(patch) {
   const r = await send({ cmd: "configure", patch });
   if (r.ok) {
@@ -381,7 +493,9 @@ async function loadConfig() {
   setToggle("localonly", config.privacy.local_only);
   setToggle("onlineonly", config.routing.online_only);
   setToggle("terminal", config.privacy.terminal_to_third_party);
+  $("denydomains").value = (config.privacy.deny_domains || []).join(", ");
   setToggle("autolang", config.voice.auto_language);
+  setToggle("skipfront", config.text?.skip_front_matter !== false);
   $("volume").value = config.voice.volume;
   $("volval").textContent = Math.round(config.voice.volume * 100) + "%";
   $("localvoice").value = config.local.per_language?.en || config.local.paired_voice?.[config.edge.voice] || config.local.voice;
@@ -442,11 +556,12 @@ $("preview").addEventListener("click", (e) =>
   busy(e.currentTarget, async () => {
     const v = $("voice").value;
     if (v && v !== config?.edge?.voice) await configure({ edge: { voice: v } });
-    if (!(config?.privacy?.consent_third_party && !config?.privacy?.local_only)) return toast("Online voices are off · turn them on under Privacy", "info");
+    if (!(config?.privacy?.consent_third_party && !config?.privacy?.local_only)) return toast("Online voices are off · turn them on under Privacy below", "info");
     await send({ cmd: "say", text: "Hello! This is how I sound when I read your documents and web pages." });
   })
 );
 onToggle("autolang", (on) => configure({ voice: { auto_language: on } }));
+onToggle("skipfront", async (on) => (await configure({ text: { skip_front_matter: on } })).ok);
 
 onToggle("consent", async (on) => {
   if (on) {
@@ -543,10 +658,6 @@ const PROVIDERS = {
   piper: { name: "Piper" },
 };
 
-async function refreshStatus() {
-  const s = await send({ cmd: "status" });
-  if (s.ok) render(s);
-}
 
 function offlineInfo() {
   return status?.data?.info?.offline || { engine: config?.local?.engine || "kokoro", kokoro: {}, piper: { voices: [] }, system: {} };
@@ -830,11 +941,11 @@ $("doctor").addEventListener("click", (e) =>
 // ════════════════════════════════════════════════════════════ start
 (async () => {
   try { $("version").textContent = "v" + (await T.app.getVersion()); } catch (_) {}
-  showPage(localStorage.getItem("speakall-page") || "now");
   await loadConfig();
-  loadHotkeys();
+  loadHotkeys(); // also fills in the shortcut hints on the main screen
+  loadRecent();
   if (config && !config.privacy.consent_third_party && !config.privacy.local_only) {
-    toast("Online voices are off · turn them on under Privacy, or install an offline voice under Voice", "info", "info");
+    toast("Online voices are off · turn them on in Settings → Privacy, or install an offline voice in Settings → Voice", "info", "info");
   }
   poll();
 })();

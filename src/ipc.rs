@@ -15,13 +15,32 @@ pub enum Request {
         /// Force the offline voice (e.g. previewing it).
         #[serde(default)]
         local: bool,
+        /// Page the text came from (browser extension), for `privacy.deny_domains`.
+        #[serde(default)]
+        url: Option<String>,
     },
     ReadSelection,
     ReadCursor,
     /// Read the selection if there is a new one, otherwise from the cursor; pressed again
     /// while reading, pause/resume.
     Read,
-    Open { target: String, from_start: bool },
+    Open {
+        target: String,
+        from_start: bool,
+        /// Start at this page (a printed page number, or "xii"); overrides the saved position.
+        #[serde(default)]
+        page: Option<String>,
+    },
+    /// Documents opened before, most recent first, with how far each was read.
+    Recent,
+    /// Read a document or web page into an audio file instead of the speakers.
+    Export {
+        target: String,
+        out: String,
+        /// Speed; the current speed when omitted.
+        #[serde(default)]
+        rate: Option<f32>,
+    },
     Pause,
     Resume,
     Toggle,

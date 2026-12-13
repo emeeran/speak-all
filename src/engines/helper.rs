@@ -41,12 +41,20 @@ impl HelperProcess {
                 return Ok(());
             }
         }
+        // Model loading errors (missing files, a broken Python environment) go to a log the
+        // user and `doctor` can read, instead of being thrown away.
+        let log = crate::config::cache_dir().join(format!("{}-helper.log", self.name));
+        let _ = std::fs::create_dir_all(crate::config::cache_dir());
+        if std::fs::metadata(&log).map(|m| m.len() > 1 << 20).unwrap_or(false) {
+            let _ = std::fs::remove_file(&log);
+        }
+        let stderr = std::fs::OpenOptions::new().create(true).append(true).open(&log).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
         let mut child = Command::new(&self.python)
             .arg(&self.script)
             .args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| EngineError::Unavailable(format!("{} helper: {e}", self.name)))?;
@@ -74,7 +82,8 @@ impl HelperProcess {
             p.stdin.flush().await?;
             let mut header = String::new();
             if p.stdout.read_line(&mut header).await? == 0 {
-                return Err(std::io::Error::other("helper exited (model failed to load?)"));
+                let log = crate::config::cache_dir().join(format!("{}-helper.log", self.name));
+                return Err(std::io::Error::other(format!("helper exited (model failed to load? see {})", log.display())));
             }
             let v: serde_json::Value = serde_json::from_str(header.trim()).map_err(std::io::Error::other)?;
             if v["ok"] != true {
@@ -86,7 +95,7 @@ impl HelperProcess {
             Ok::<_, std::io::Error>(buf)
         };
         match tokio::time::timeout(timeout, io).await {
-            Ok(Ok(buf)) => Ok(buf.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+            Ok(Ok(buf)) => Ok(buf.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
             Ok(Err(e)) => {
                 *guard = None;
                 Err(EngineError::Transient(format!("{}: {e}", self.name)))
