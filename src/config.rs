@@ -19,6 +19,21 @@ pub struct Config {
     pub capture: CaptureCfg,
     pub cache: CacheCfg,
     pub hotkeys: HotkeysCfg,
+    pub ui: UiCfg,
+}
+
+/// Desktop integration served by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiCfg {
+    /// Top-bar icon (needs the AppIndicator extension on GNOME). Applies on daemon restart.
+    pub tray: bool,
+}
+
+impl Default for UiCfg {
+    fn default() -> Self {
+        Self { tray: true }
+    }
 }
 
 /// Global shortcuts (see `hotkeys.rs`). Actions not listed use their default.

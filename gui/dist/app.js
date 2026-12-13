@@ -28,8 +28,33 @@ function sectionEl(key) {
   return document.querySelector(`#settingsview .sec[data-key="${key}"]`);
 }
 
+// Reading (the text, full size) and Library (open things, continue reading) tabs; Settings
+// covers both. The media dock stays at the bottom of all three.
+let tab = "reader";
+function showTab(t) {
+  tab = t;
+  for (const b of document.querySelectorAll("#tabs [data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === t));
+  if (!$("settingsview").hidden) return closeSettings();
+  $("readerview").hidden = t !== "reader";
+  $("homeview").hidden = t !== "home";
+  if (t === "home") loadRecent();
+  if (t === "reader") follow(true);
+}
+$("tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-tab]");
+  if (b) showTab(b.dataset.tab);
+});
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-tab-go]");
+  if (a) {
+    e.preventDefault();
+    showTab(a.dataset.tabGo);
+  }
+});
+
 function openSettings(key = null) {
-  $("mainview").hidden = true;
+  $("readerview").hidden = true;
+  $("homeview").hidden = true;
   $("settingsview").hidden = false;
   $("opensettings").hidden = true;
   loadConfig();
@@ -43,10 +68,9 @@ function openSettings(key = null) {
 
 function closeSettings() {
   $("settingsview").hidden = true;
-  $("mainview").hidden = false;
   $("opensettings").hidden = false;
   clearSearch();
-  loadRecent();
+  showTab(tab);
 }
 
 function jumpTo(key) {
@@ -61,7 +85,7 @@ function jumpTo(key) {
 
 $("opensettings").addEventListener("click", () => openSettings());
 $("back").addEventListener("click", closeSettings);
-$("minititle").addEventListener("click", closeSettings);
+$("title").addEventListener("click", () => showTab("reader"));
 nav.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-key]");
   if (b) jumpTo(b.dataset.key);
@@ -181,39 +205,26 @@ function render(s) {
   $("state").className = "chip " + state;
   $("ministate").className = "dot " + state;
   setPlayIcon($("play"), state);
-  setPlayIcon($("miniplay"), state);
 
-  if (state === "idle") {
-    const ocr = info.ocr;
-    $("minitext").textContent = ocr ? `Recognising ${ocr.title}…` : "Idle";
+  const ocr = info.ocr;
+  if (state === "idle" && !d.title) {
+    $("title").textContent = ocr ? ocr.title : "Nothing playing";
     $("bar").style.width = ocr ? Math.round((ocr.done * 100) / Math.max(1, ocr.total)) + "%" : "0";
-    $("pct").textContent = ocr ? Math.round((ocr.done * 100) / Math.max(1, ocr.total)) + "%" : "";
+    $("pct").textContent = "";
     $("engine").textContent = "";
-    $("pos").textContent = ocr ? `${ocr.done} of ${ocr.total} pages · reading starts when it's ready` : "";
+    $("pos").textContent = ocr ? `Recognising the text (OCR): ${ocr.done} of ${ocr.total} pages · reading starts when it's ready` : "";
+    if (ocr) $("state").textContent = "preparing";
     $("pagebtn").hidden = true;
-    if (ocr) {
-      $("title").textContent = ocr.title;
-      $("sentence").textContent = "Recognising the text of this book (OCR). This happens once; it's kept for next time.";
-      $("state").textContent = "preparing";
-    }
+    showReader(null, ocr);
     return;
   }
   $("title").textContent = d.title || "";
-  $("minitext").textContent = d.title || state;
   $("bar").style.width = (d.percent || 0) + "%";
   $("pct").textContent = Math.round(d.percent || 0) + "%";
-  if (d.sentence) {
-    const hl = localStorage.getItem("speakall-wordhl") !== "off";
-    const i = hl && d.word ? d.sentence.indexOf(d.word) : -1;
-    $("sentence").innerHTML = i >= 0
-      ? esc(d.sentence.slice(0, i)) + "<mark>" + esc(d.word) + "</mark>" + esc(d.sentence.slice(i + d.word.length))
-      : esc(d.sentence);
-  }
   const remote = d.engine === "edge" || d.engine === "gtts";
   const vname = (d.voice || "").replace(/^[a-z]{2,3}-[A-Z]{2,4}-/, "").replace(/(Multilingual)?Neural$/, "");
-  $("engine").textContent = d.engine
-    ? `${remote ? "☁ Online" : "⌂ Offline"} · ${vname || d.engine}${d.offline_reason ? " · " + d.offline_reason : ""}`
-    : "Preparing…";
+  $("engine").textContent = d.engine ? `${remote ? "☁" : "⌂"} ${vname || d.engine}` : state === "idle" ? "" : "Preparing…";
+  $("engine").title = d.offline_reason ? `Offline voice: ${d.offline_reason}` : "";
   // Documents show their page (a button to go to another); other text its sentence.
   const paged = d.target && d.page && d.pages > 1;
   $("pagebtn").hidden = !paged;
@@ -223,8 +234,147 @@ function render(s) {
   } else {
     $("pos").textContent = d.sentence_count ? `Sentence ${d.sentence_index + 1} of ${d.sentence_count}` : "";
   }
+  showReader(d, null);
   if (d.error) toast(d.error, "error", "play");
 }
+
+// ════════════════════════════════════════════════════════════ reading view
+// The sentences around the reading position, fetched in windows; the current one is
+// highlighted and kept in view unless the user has scrolled away to look elsewhere.
+const WINDOW_BEFORE = 60, WINDOW_AFTER = 240;
+let rv = { session: null, from: 0, to: 0, current: -1, loading: false };
+let userScrolledAt = 0;
+let lastSession = null;
+
+async function loadSentences(title, around) {
+  rv.loading = true;
+  const from = Math.max(0, around - WINDOW_BEFORE);
+  const r = await send({ cmd: "sentences", from, count: WINDOW_BEFORE + WINDOW_AFTER });
+  rv.loading = false;
+  if (!r.ok || !r.data) return;
+  const box = $("readertext");
+  box.replaceChildren();
+  let p = document.createElement("p");
+  r.data.items.forEach((it, k) => {
+    const span = document.createElement("span");
+    span.className = "s";
+    span.dataset.i = String(r.data.from + k);
+    span.textContent = it.text + " ";
+    p.appendChild(span);
+    if (it.para_end) {
+      box.appendChild(p);
+      p = document.createElement("p");
+    }
+  });
+  if (p.childNodes.length) box.appendChild(p);
+  rv = { session: r.data.reading, title, from: r.data.from, to: r.data.from + r.data.items.length, total: r.data.total, current: -1, loading: false };
+}
+
+function showReader(d, ocr) {
+  const box = $("readertext");
+  if (!d) {
+    // Nothing is being read: say so, or show the recognition in progress.
+    if (rv.session !== null) {
+      rv = { session: null, from: 0, to: 0, current: -1, loading: false };
+      box.replaceChildren();
+    }
+    box.hidden = true;
+    $("readerempty").hidden = false;
+    $("readerempty").firstElementChild.textContent = ocr ? `Recognising the text of ${ocr.title} (OCR): ${ocr.done} of ${ocr.total} pages. This happens once; reading starts when it's ready.` : "Nothing is being read.";
+    $("readerempty").lastElementChild.hidden = !!ocr;
+    $("follow").hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $("readerempty").hidden = true;
+  const i = d.sentence_index ?? 0;
+  // A new text started (a seek or speed change keeps its `reading` id): show it.
+  if (d.reading !== lastSession) {
+    lastSession = d.reading;
+    // Something new started: show it (not while Settings is open, e.g. a voice preview).
+    if (tab !== "reader" && $("settingsview").hidden && d.state === "playing") showTab("reader");
+  }
+  // The same text after a jump keeps its window; fetch ahead before reaching its end.
+  const same = rv.session === d.reading;
+  const nearEnd = i >= rv.to - 15 && rv.to < rv.total;
+  if (!same || i < rv.from || i >= rv.to || nearEnd) {
+    if (!rv.loading) loadSentences(d.title, i).then(() => {
+      highlight(i, d.word);
+      if (Date.now() - userScrolledAt > 5000) follow(true);
+    });
+    if (!same || i < rv.from || i >= rv.to) return;
+  }
+  rv.session = d.reading;
+  highlight(i, d.word);
+}
+
+function highlight(i, word) {
+  const box = $("readertext");
+  if (rv.current !== i) {
+    const old = box.querySelector(".s.cur");
+    if (old) {
+      // Drop its word highlight too, or every sentence read keeps one marked word.
+      old.classList.remove("cur");
+      if (old.dataset.mark) {
+        old.replaceChildren(document.createTextNode(old.textContent));
+        old.dataset.mark = "";
+      }
+    }
+    rv.current = i;
+  }
+  const el = box.querySelector(`.s[data-i="${i}"]`);
+  if (!el) return;
+  el.classList.add("cur");
+  // The spoken word, inside the current sentence.
+  const hl = localStorage.getItem("speakall-wordhl") !== "off";
+  const text = el.textContent;
+  const at = hl && word ? text.indexOf(word) : -1;
+  const want = at >= 0 ? `${at}:${word}` : "";
+  if (el.dataset.mark !== want) {
+    el.dataset.mark = want;
+    if (at >= 0) {
+      el.replaceChildren(document.createTextNode(text.slice(0, at)), Object.assign(document.createElement("mark"), { textContent: word }), document.createTextNode(text.slice(at + word.length)));
+    } else {
+      el.replaceChildren(document.createTextNode(text));
+    }
+  }
+  follow(false);
+}
+
+// Keep the current sentence a third of the way down, unless the user scrolled recently.
+function follow(force) {
+  const el = $("readertext").querySelector(".s.cur");
+  const view = $("readerview");
+  if (!el || view.hidden) return;
+  const away = Date.now() - userScrolledAt < 5000;
+  const r = el.getBoundingClientRect(), v = view.getBoundingClientRect();
+  const offscreen = r.bottom < v.top || r.top > v.bottom;
+  $("follow").hidden = !(away && offscreen);
+  if (away && !force) return;
+  const target = view.scrollTop + (r.top - v.top) - v.height / 3;
+  if (force || r.top < v.top + 40 || r.bottom > v.top + v.height * 0.7) {
+    programmaticScroll = true;
+    view.scrollTo({ top: Math.max(0, target), behavior: force ? "auto" : "smooth" });
+    setTimeout(() => (programmaticScroll = false), 600);
+  }
+}
+let programmaticScroll = false;
+$("readerview").addEventListener("scroll", () => {
+  if (!programmaticScroll) userScrolledAt = Date.now();
+});
+$("readerview").addEventListener("wheel", () => (userScrolledAt = Date.now()), { passive: true });
+$("follow").addEventListener("click", () => {
+  userScrolledAt = 0;
+  follow(true);
+  $("follow").hidden = true;
+});
+// Click a sentence to read from there.
+$("readertext").addEventListener("click", (e) => {
+  const el = e.target.closest(".s[data-i]");
+  if (!el || window.getSelection()?.toString()) return;
+  userScrolledAt = 0;
+  send({ cmd: "seek_to", sentence: Number(el.dataset.i) });
+});
 
 async function poll() {
   const s = await send({ cmd: "status" });
@@ -247,7 +397,6 @@ function playPause() {
   toast("Nothing to play yet: read a selection, open a book or paste some text", "info");
 }
 $("play").addEventListener("click", playPause);
-$("miniplay").addEventListener("click", playPause);
 
 let rateTimer;
 function changeRate(r) {
@@ -418,6 +567,16 @@ async function loadRecent() {
     list.appendChild(row);
   }
 }
+$("clearrecent").addEventListener("click", (e) =>
+  busy(e.currentTarget, async () => {
+    const ok = await T.dialog.confirm("Remove every book from the list? Speak All will also forget where you stopped in each.", {
+      title: "Clear the list?", kind: "warning", okLabel: "Clear", cancelLabel: "Cancel",
+    });
+    if (!ok) return;
+    const r = await send({ cmd: "clear_recent" }, { quiet: false });
+    if (r.ok) loadRecent();
+  })
+);
 $("openfile").addEventListener("click", (e) =>
   busy(e.currentTarget, async () => {
     const path = await T.dialog.open({
@@ -652,9 +811,75 @@ segment("theme", "speakall-theme", "system", (v) => {
   document.documentElement.classList.remove("light", "dark", "sepia", "grey");
   if (v !== "system") document.documentElement.classList.add(v);
 });
-segment("textsize", "speakall-textsize", "m", (v) => {
-  document.documentElement.style.setProperty("--reading", { s: "16px", m: "20px", l: "24px", xl: "30px" }[v] || "20px");
+// Reading text: font, size, line spacing, width. Each control appears twice (Settings and
+// the reading view's "Aa" panel); both are kept in step.
+const READ_DEFAULTS = { font: "serif", size: 19, leading: "normal", width: "medium" };
+const READ_FONTS = {
+  serif: 'Georgia, "Noto Serif", "Noto Serif Tamil", "Noto Serif Devanagari", "Noto Serif Bengali", "Noto Serif Telugu", "Noto Serif Kannada", "Noto Serif Malayalam", "Noto Sans Tamil", serif',
+  sans: '"Noto Sans", "Inter", system-ui, "Noto Sans Tamil", "Noto Sans Devanagari", "Noto Sans Bengali", "Noto Sans Telugu", "Noto Sans Kannada", "Noto Sans Malayalam", sans-serif',
+  easy: '"Atkinson Hyperlegible", "Lexend", "OpenDyslexic", "Noto Sans", "Inter", system-ui, "Noto Sans Tamil", "Noto Sans Devanagari", sans-serif',
+};
+const READ_LEADING = { tight: 1.45, normal: 1.7, loose: 2.0 };
+const READ_WIDTH = { narrow: "60ch", medium: "72ch", wide: "96ch", full: "none" };
+function readPref(k) {
+  const v = localStorage.getItem("speakall-read-" + k);
+  if (v !== null) return k === "size" ? Number(v) || READ_DEFAULTS.size : v;
+  // The old S/M/L/XL size setting.
+  if (k === "size") return { s: 16, m: 19, l: 24, xl: 30 }[localStorage.getItem("speakall-textsize")] || READ_DEFAULTS.size;
+  return READ_DEFAULTS[k];
+}
+function applyReadPrefs() {
+  const p = { font: readPref("font"), size: readPref("size"), leading: readPref("leading"), width: readPref("width") };
+  const st = document.documentElement.style;
+  st.setProperty("--reader-font", READ_FONTS[p.font] || READ_FONTS.serif);
+  st.setProperty("--reader-size", p.size + "px");
+  st.setProperty("--reader-leading", READ_LEADING[p.leading] || 1.7);
+  st.setProperty("--reader-width", READ_WIDTH[p.width] || "72ch");
+  st.setProperty("--reader-spacing", p.font === "easy" ? ".035em" : "normal");
+  st.setProperty("--reader-words", p.font === "easy" ? ".12em" : "normal");
+  document.documentElement.classList.toggle("reader-full", p.width === "full");
+  for (const el of document.querySelectorAll(".seg[data-pref]")) {
+    const v = p[el.dataset.pref];
+    el.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.v === v)));
+  }
+  for (const o of document.querySelectorAll(".sizeval")) o.textContent = p.size + " px";
+  follow(true);
+}
+function setReadPref(k, v) {
+  localStorage.setItem("speakall-read-" + k, String(v));
+  applyReadPrefs();
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest(".seg[data-pref] button");
+  if (b) return setReadPref(b.closest(".seg").dataset.pref, b.dataset.v);
+  const step = e.target.closest("[data-pref-size] [data-step]");
+  if (step) setReadPref("size", Math.min(40, Math.max(12, readPref("size") + Number(step.dataset.step))));
 });
+$("readprefs").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = $("readpanel").hidden;
+  $("readpanel").hidden = !open;
+  $("readprefs").setAttribute("aria-expanded", String(open));
+});
+document.addEventListener("click", (e) => {
+  if (!$("readpanel").hidden && !e.target.closest("#readpanel, #readprefs")) {
+    $("readpanel").hidden = true;
+    $("readprefs").setAttribute("aria-expanded", "false");
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("readpanel").hidden) {
+    $("readpanel").hidden = true;
+    $("readprefs").setAttribute("aria-expanded", "false");
+    e.stopImmediatePropagation();
+  }
+}, true);
+$("readreset").addEventListener("click", () => {
+  for (const k of Object.keys(READ_DEFAULTS)) localStorage.removeItem("speakall-read-" + k);
+  localStorage.removeItem("speakall-textsize");
+  applyReadPrefs();
+});
+applyReadPrefs();
 setToggle("wordhl", localStorage.getItem("speakall-wordhl") !== "off");
 onToggle("wordhl", (on) => localStorage.setItem("speakall-wordhl", on ? "on" : "off"));
 

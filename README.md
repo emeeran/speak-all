@@ -28,8 +28,8 @@ is reported instead.
 ### Desktop app (.deb)
 
 ```sh
-scripts/build-deb.sh                                   # → dist/speak-all_0.4.2_amd64.deb
-sudo apt install ./dist/speak-all_0.4.2_amd64.deb
+scripts/build-deb.sh                                   # → dist/speak-all_0.4.6_amd64.deb
+sudo apt install ./dist/speak-all_0.4.6_amd64.deb
 ```
 
 The package installs the **Speak All** window (`speak-all-gui`, in the app menu and in
@@ -67,7 +67,7 @@ installer uses `uv` if present, otherwise `python3-venv`.
 | Super+Alt+. / , | `speak-all next` / `prev` (`-p` for paragraphs) |
 | Super+Alt+P | `speak-all local-only toggle` |
 
-The same choices are in the top-bar icon's menu while the app is open (needs the AppIndicator
+The same choices are in the top-bar icon's menu, served by the daemon (needs the AppIndicator
 extension, on by default in Ubuntu), and on the app's dock icon (right-click). In Files, documents get
 **Read aloud with Speak All** on right-click (top level with `python3-nautilus`, otherwise under
 Scripts). Linux has no way to add items to other apps' own right-click menus, so there are two more:
@@ -81,8 +81,10 @@ Scripts). Linux has no way to add items to other apps' own right-click menus, so
   Shortcuts → **Choose button**) and press the button to use. It opens the Speak menu.
   `speak-all mouse-button off` removes it.
 
-The app can start at login, optionally minimized to the top-bar icon (General → Startup). Its
-close button hides the window to the top-bar icon; quit from the icon's menu.
+The app can start at login, optionally minimized to the top-bar icon (General → Startup). Closing
+the window quits it, freeing its memory; shortcuts and the top-bar icon keep working, because the
+daemon (about 10 MB) serves them. The icon's **Quit** stops the daemon. Set `[ui] tray = false` in
+the config to hide the icon.
 `speak-all online-only on` uses online voices only, with no offline fallback (text the privacy
 rules keep local, such as secrets, still uses the offline voice); it and `local-only` turn each other off.
 

@@ -16,6 +16,7 @@ mod ocr;
 mod pointer_menu;
 mod setup;
 mod text;
+mod tray;
 
 use clap::{Parser, Subcommand};
 use ipc::{socket_path, Request, Response};
@@ -76,6 +77,9 @@ enum Cmd {
         /// Print as JSON (for the app)
         #[arg(long)]
         json: bool,
+        /// Empty the list (forgets where each document was read to)
+        #[arg(long)]
+        clear: bool,
     },
     /// Read a file or web page into an audio file (.wav; .mp3/.ogg/.opus/.m4a/.flac with ffmpeg)
     Export {
@@ -283,7 +287,10 @@ fn path_label(info: &serde_json::Value) -> String {
     }
 }
 
-#[tokio::main]
+// Two workers are plenty for one reading session plus socket requests; the default (one per
+// CPU core) only adds threads and per-thread allocator arenas. Heavy work (OCR, decoding)
+// runs in subprocesses or the blocking pool, which this doesn't limit.
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     // Chrome starts the native messaging host as `speak-all chrome-extension://ID/`.
     if let Some(origin) = std::env::args().nth(1).filter(|a| native_host::is_invocation(a)) {
@@ -358,7 +365,8 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Cmd::ReadCursor => Request::ReadCursor,
         Cmd::Read => Request::Read,
         Cmd::Open { target, from_start, page } => Request::Open { target: absolute_target(target)?, from_start, page },
-        Cmd::Recent { json } => {
+        Cmd::Recent { clear: true, .. } => Request::ClearRecent { target: None },
+        Cmd::Recent { json, clear: false } => {
             let r = send(&Request::Recent).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r.data)?);

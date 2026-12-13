@@ -41,6 +41,9 @@ struct Prepared {
     /// document's own (printed or PDF pages) rather than estimated.
     pages: Vec<(String, usize)>,
     pages_exact: bool,
+    /// Identifies one reading of one text: kept when a seek or speed change restarts it
+    /// (each restart is a new session id), so the window can tell a jump from a new text.
+    reading: u64,
 }
 
 struct Session {
@@ -130,7 +133,13 @@ fn saved_offset(p: &Positions, key: &str, target: &str) -> usize {
     p.0.values().filter(|v| v.target.as_deref() == Some(target)).max_by_key(|v| v.updated).map(|v| v.offset).unwrap_or(0)
 }
 
+/// positions.json is read, changed and rewritten by the reading monitor, by stopping and by
+/// clearing the list, possibly at once on different threads: one at a time, or one's change
+/// is lost (and both would share the same temporary file).
+static POSITIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save_position(key: &str, pos: Position) {
+    let _g = POSITIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut p = load_positions();
     // One position per file or address: the content key changes whenever the content does.
     if let Some(t) = &pos.target {
@@ -138,7 +147,31 @@ fn save_position(key: &str, pos: Position) {
     }
     p.0.insert(key.to_string(), pos);
     prune_positions(&mut p);
-    let Ok(data) = serde_json::to_vec_pretty(&p) else { return };
+    write_positions(&p);
+}
+
+/// Forget documents in the recent list: one (by file or address), or all of them.
+fn clear_positions(target: Option<&str>) -> usize {
+    let _g = POSITIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = load_positions();
+    let n = forget(&mut p, target);
+    write_positions(&p);
+    n
+}
+
+/// Positions without a file or address (text read from a window) aren't in the list and stay.
+fn forget(p: &mut Positions, target: Option<&str>) -> usize {
+    let before = p.0.len();
+    p.0.retain(|_, v| match (target, v.target.as_deref()) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(t), Some(v)) => t != v,
+    });
+    before - p.0.len()
+}
+
+fn write_positions(p: &Positions) {
+    let Ok(data) = serde_json::to_vec_pretty(p) else { return };
     let _ = std::fs::create_dir_all(data_dir());
     // Write beside the file and rename: a crash mid-write must not lose every position.
     let tmp = data_dir().join(format!("positions.json.{}.tmp", std::process::id()));
@@ -345,6 +378,7 @@ impl Daemon {
             page_marks,
             pages: Vec::new(),
             pages_exact: false,
+            reading: 0,
         }
     }
 
@@ -436,6 +470,10 @@ impl Daemon {
         let pieces = pieces_from(&prep.text, &sentences, first_idx, &cfg);
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut prep = prep;
+        if prep.reading == 0 {
+            prep.reading = id;
+        }
         self.activity.fetch_add(1, Ordering::SeqCst);
         let shared = player::Shared::new(cfg.voice.volume);
         // Until audio starts, the position is the start sentence (so seek/status/resume are right).
@@ -601,6 +639,8 @@ impl Daemon {
             "online_only": cfg.routing.online_only,
             "profile": cfg.routing.profile,
             "consent_third_party": cfg.privacy.consent_third_party,
+            // Whether the top-bar icon is showing (the window relies on it to start hidden).
+            "tray": crate::tray::SHOWN.load(Ordering::SeqCst),
             "local_voice_installed": self.router.kokoro.installed() || self.router.piper.installed(),
             "local_voice_loaded": self.router.kokoro.loaded() || self.router.piper.loaded(),
             "offline": {
@@ -624,6 +664,8 @@ impl Daemon {
         let state = if p.finished { "idle" } else if paused { "paused" } else { "playing" };
         Response::ok(state).with(serde_json::json!({
             "state": state,
+            "session": s.id,
+            "reading": s.prepared.reading,
             "title": s.prepared.title,
             "source": s.prepared.source,
             "app": s.prepared.app,
@@ -791,6 +833,24 @@ impl Daemon {
                     }
                 }
             }
+            Request::ClearRecent { target } => {
+                // The document being read would be saved again within seconds (and on stop):
+                // forget it for this reading too.
+                let mut g = self.session.lock().await;
+                if let Some(s) = g.as_mut() {
+                    if s.prepared.doc_target.is_some() && (target.is_none() || s.prepared.doc_target == target) {
+                        s.prepared.doc_key = None;
+                    }
+                }
+                let n = clear_positions(target.as_deref());
+                drop(g);
+                Response::ok(match (target.is_some(), n) {
+                    (true, 0) => "Not in the list".to_string(),
+                    (true, _) => "Removed from the list".to_string(),
+                    (false, 0) => "The list is already empty".to_string(),
+                    (false, n) => format!("Cleared {n} document{}", if n == 1 { "" } else { "s" }),
+                })
+            }
             Request::Recent => {
                 let mut list: Vec<Position> = load_positions().0.into_values().filter(|p| p.target.is_some()).collect();
                 list.sort_by_key(|p| std::cmp::Reverse(p.updated));
@@ -856,6 +916,17 @@ impl Daemon {
                     starts[target]
                 })
                 .await
+            }
+            Request::SeekTo { sentence } => self.restart_at(move |s, _| sentence.min(s.sentences.len().saturating_sub(1))).await,
+            Request::Sentences { from, count } => {
+                let g = self.session.lock().await;
+                let Some(s) = g.as_ref() else { return Response::err("Not reading") };
+                let end = from.saturating_add(count.min(2000)).min(s.sentences.len());
+                let items: Vec<_> = s.sentences[from.min(end)..end]
+                    .iter()
+                    .map(|x| serde_json::json!({"text": &s.prepared.text[x.start..x.end], "para_end": x.para_end}))
+                    .collect();
+                Response::ok(format!("{} sentences", items.len())).with(serde_json::json!({"session": s.id, "reading": s.prepared.reading, "from": from, "total": s.sentences.len(), "items": items}))
             }
             Request::Status => self.status().await,
             Request::Voices { lang } => match self.router.edge.list_voices().await {
@@ -957,6 +1028,11 @@ pub async fn run() -> anyhow::Result<()> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     tracing::info!("listening on {}", path.display());
+
+    // Top-bar icon (opens the window on demand; the window is not kept running).
+    if daemon.cfg().ui.tray {
+        tokio::spawn(crate::tray::spawn(daemon.clone()));
+    }
 
     // Browsers and Electron apps only share their text with accessibility on (and Electron
     // only with --force-renderer-accessibility), so turn both on by default.
@@ -1108,6 +1184,24 @@ mod tests {
         assert_eq!(saved_offset(&p, "newer", "https://news.example/a"), 40);
         assert_eq!(saved_offset(&p, "changed", "https://news.example/a"), 40);
         assert_eq!(saved_offset(&p, "changed", "/home/x/c.md"), 0);
+    }
+
+    #[test]
+    fn clearing_the_list_forgets_documents_only() {
+        let pos = |target: Option<&str>| Position { offset: 5, title: "t".into(), updated: 1, target: target.map(String::from), len: 10 };
+        let fill = || {
+            let mut p = Positions::default();
+            p.0.insert("a".into(), pos(Some("/books/a.epub")));
+            p.0.insert("b".into(), pos(Some("https://example.org/b")));
+            p.0.insert("c".into(), pos(None));
+            p
+        };
+        let mut p = fill();
+        assert_eq!(forget(&mut p, Some("/books/a.epub")), 1);
+        assert!(!p.0.contains_key("a") && p.0.contains_key("b"));
+        let mut p = fill();
+        assert_eq!(forget(&mut p, None), 2);
+        assert_eq!(p.0.keys().collect::<Vec<_>>(), vec!["c"]);
     }
 
     #[test]

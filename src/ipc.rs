@@ -33,6 +33,11 @@ pub enum Request {
     },
     /// Documents opened before, most recent first, with how far each was read.
     Recent,
+    /// Forget documents in the recent list (and where they were read to): one, or all.
+    ClearRecent {
+        #[serde(default)]
+        target: Option<String>,
+    },
     /// Read a document or web page into an audio file instead of the speakers.
     Export {
         target: String,
@@ -52,6 +57,10 @@ pub enum Request {
     Seek { sentences: i64 },
     /// Move by paragraphs (negative = back).
     SeekParagraph { paragraphs: i64 },
+    /// Read from this sentence (an index from `Sentences`).
+    SeekTo { sentence: usize },
+    /// The sentences of what is being read, `from` (an index) on, for the reading view.
+    Sentences { from: usize, count: usize },
     Status,
     Voices { lang: Option<String> },
     /// "on" | "off" | "toggle"

@@ -9,6 +9,8 @@ ExecStart=/usr/bin/speak-all daemon
 Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=info
+# glibc otherwise keeps up to 8 malloc arenas per core: wasted memory for a small daemon.
+Environment=MALLOC_ARENA_MAX=2
 MemoryHigh=300M
 
 [Install]

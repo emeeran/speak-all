@@ -49,46 +49,56 @@
       <img src="icon.png" alt="" width="20" height="20">
       <span class="brandname">Speak All</span>
       <button id="path" class="path" title="Where the voice runs · click to switch local-only on or off">…</button>
+      <div id="tabs" class="tabs" role="tablist" aria-label="View">
+        <button role="tab" data-tab="reader" aria-selected="true">Reading</button><button role="tab" data-tab="home" aria-selected="false">Library</button>
+      </div>
       <span class="spacer"></span>
       <button id="opensettings" class="topbtn" title="Settings (Ctrl+,)"><svg class="i"><use href="#i-gear"/></svg>Settings</button>
     </header>
 
-    <!-- ═══════════════════════ Main screen ═══════════════════════ -->
-    <main id="mainview" class="view">
-      <div class="column">
-        <section class="card player" aria-label="Now playing">
-          <div class="now-top">
-            <span id="state" class="chip">idle</span>
-            <span id="title" class="now-title">Nothing playing</span>
-            <span id="pct" class="muted"></span>
-          </div>
-          <p id="sentence" class="sentence">Select text in any window and press <span class="hk" data-hk="read"><kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd></span>, or open a book below.</p>
-          <div class="progress"><div id="bar"></div></div>
-          <div class="now-meta">
-            <span id="engine"></span>
-            <span class="meta-right"><button id="pagebtn" class="linkbtn" title="Go to another page" hidden></button><span id="pos"></span></span>
-          </div>
-          <form id="pageform" class="pageform" hidden>
-            <span>Go to page</span><input id="pageinput" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Page"><button type="submit" class="sbtn primary">Go</button><button type="button" id="pagecancel" class="sbtn ghost">Cancel</button>
-          </form>
-          <div class="transport" role="group" aria-label="Playback">
-            <button class="tbtn" data-cmd='{"cmd":"seek_paragraph","paragraphs":-1}' title="Previous paragraph (Shift+←)" aria-label="Previous paragraph"><svg class="s"><use href="#i-pprev-s"/></svg></button>
-            <button class="tbtn" data-cmd='{"cmd":"seek","sentences":-1}' title="Previous sentence (←)" aria-label="Previous sentence"><svg class="s"><use href="#i-prev-s"/></svg></button>
-            <button id="play" class="tbtn main" title="Play / pause (Space)" aria-label="Play or pause"><svg class="s"><use href="#i-play-s"/></svg></button>
-            <button class="tbtn" data-cmd='{"cmd":"seek","sentences":1}' title="Next sentence (→)" aria-label="Next sentence"><svg class="s"><use href="#i-next-s"/></svg></button>
-            <button class="tbtn" data-cmd='{"cmd":"seek_paragraph","paragraphs":1}' title="Next paragraph (Shift+→)" aria-label="Next paragraph"><svg class="s"><use href="#i-pnext-s"/></svg></button>
-            <button class="tbtn" data-cmd='{"cmd":"stop"}' title="Stop (Esc)" aria-label="Stop"><svg class="s"><use href="#i-stop-s"/></svg></button>
-          </div>
-          <div class="tune">
-            <div class="speed" role="group" aria-label="Speed">
-              <button id="slower" class="stepbtn" title="Slower (−)" aria-label="Slower">−</button>
-              <button id="rateval" class="rateval" title="Speed · click for normal speed">1.00×</button>
-              <button id="faster" class="stepbtn" title="Faster (+)" aria-label="Faster">+</button>
-            </div>
-            <label class="volume" title="Volume"><svg class="i"><use href="#i-voice"/></svg><input id="volume" type="range" min="0.1" max="1.5" step="0.05" aria-label="Volume"><output id="volval" class="val"></output></label>
-          </div>
-        </section>
+    <!-- ═══════════════════════ Reading ═══════════════════════ -->
+    <main id="readerview" class="view">
+      <button id="readprefs" class="readprefs" title="Font, size, spacing and width" aria-label="Text settings" aria-expanded="false">Aa</button>
+      <div id="readpanel" class="readpanel card" hidden role="dialog" aria-label="Text settings">
+              <div class="row">
+                <div class="lbl">Reading font</div>
+                <div class="ctl"><div class="seg" data-pref="font" role="radiogroup" aria-label="Reading font">
+                  <button data-v="serif" role="radio" class="f-serif">Serif</button><button data-v="sans" role="radio" class="f-sans">Sans</button><button data-v="easy" role="radio" class="f-easy" title="Wider letter and word spacing, easier for many readers">Easy-read</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Text size</div>
+                <div class="ctl"><div class="speed" data-pref-size role="group" aria-label="Text size">
+                  <button class="stepbtn" data-step="-1" title="Smaller" aria-label="Smaller text">A−</button><output class="rateval sizeval">20 px</output><button class="stepbtn" data-step="1" title="Larger" aria-label="Larger text">A+</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Line spacing</div>
+                <div class="ctl"><div class="seg" data-pref="leading" role="radiogroup" aria-label="Line spacing">
+                  <button data-v="tight" role="radio">Compact</button><button data-v="normal" role="radio">Normal</button><button data-v="loose" role="radio">Relaxed</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Text width</div>
+                <div class="ctl"><div class="seg" data-pref="width" role="radiogroup" aria-label="Text width">
+                  <button data-v="narrow" role="radio">Narrow</button><button data-v="medium" role="radio">Medium</button><button data-v="wide" role="radio">Wide</button><button data-v="full" role="radio">Full width</button>
+                </div></div>
+              </div>
+              <div class="row"><div class="lbl"></div><div class="ctl"><button id="readreset" class="linkbtn">Reset to defaults</button></div></div>
+      </div>
+      <article id="reader" class="reader" aria-live="off" aria-label="Text being read">
+        <div id="readerempty" class="reader-empty">
+          <p>Nothing is being read.</p>
+          <p class="muted">Select text in any window and press <span class="hk" data-hk="read"><kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>A</kbd></span>, or open a book from the <a href="#" data-tab-go="home">Library</a>.</p>
+        </div>
+        <div id="readertext" class="reader-text" hidden></div>
+      </article>
+      <button id="follow" class="follow" hidden>↓ Back to the current sentence</button>
+    </main>
 
+    <!-- ═══════════════════════ Library ═══════════════════════ -->
+    <main id="homeview" class="view" hidden>
+      <div class="column">
         <section class="actions" aria-label="Read">
           <button id="selection" class="action"><svg class="i"><use href="#i-select"/></svg><span>Read selection<small class="hk" data-hk="read"></small></span></button>
           <button id="cursor" class="action"><svg class="i"><use href="#i-cursor"/></svg><span>Read from cursor<small class="hk" data-hk="read-cursor"></small></span></button>
@@ -102,7 +112,7 @@
         </form>
 
         <section id="recentcard" class="recent" hidden>
-          <h3>Continue reading</h3>
+          <h3>Continue reading<button id="clearrecent" class="linkbtn" title="Empty this list (forgets where you stopped in each)">Clear</button></h3>
           <div id="recentlist" class="card"></div>
         </section>
 
@@ -270,9 +280,27 @@
                 </div></div>
               </div>
               <div class="row">
-                <div class="lbl">Reading text size</div>
-                <div class="ctl"><div class="seg" id="textsize" role="radiogroup">
-                  <button data-v="s" role="radio">S</button><button data-v="m" role="radio">M</button><button data-v="l" role="radio">L</button><button data-v="xl" role="radio">XL</button>
+                <div class="lbl">Reading font</div>
+                <div class="ctl"><div class="seg" data-pref="font" role="radiogroup" aria-label="Reading font">
+                  <button data-v="serif" role="radio" class="f-serif">Serif</button><button data-v="sans" role="radio" class="f-sans">Sans</button><button data-v="easy" role="radio" class="f-easy" title="Wider letter and word spacing, easier for many readers">Easy-read</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Text size</div>
+                <div class="ctl"><div class="speed" data-pref-size role="group" aria-label="Text size">
+                  <button class="stepbtn" data-step="-1" title="Smaller" aria-label="Smaller text">A−</button><output class="rateval sizeval">20 px</output><button class="stepbtn" data-step="1" title="Larger" aria-label="Larger text">A+</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Line spacing</div>
+                <div class="ctl"><div class="seg" data-pref="leading" role="radiogroup" aria-label="Line spacing">
+                  <button data-v="tight" role="radio">Compact</button><button data-v="normal" role="radio">Normal</button><button data-v="loose" role="radio">Relaxed</button>
+                </div></div>
+              </div>
+              <div class="row">
+                <div class="lbl">Text width<small>Full width uses the whole window</small></div>
+                <div class="ctl"><div class="seg" data-pref="width" role="radiogroup" aria-label="Text width">
+                  <button data-v="narrow" role="radio">Narrow</button><button data-v="medium" role="radio">Medium</button><button data-v="wide" role="radio">Wide</button><button data-v="full" role="radio">Full width</button>
                 </div></div>
               </div>
               <div class="row">
@@ -280,11 +308,11 @@
                 <div class="ctl"><button class="toggle" role="switch" id="wordhl" aria-checked="true" aria-label="Highlight spoken word"></button></div>
               </div>
               <div class="row">
-                <div class="lbl">Start at login<small>the close button (✕) keeps Speak All in the top bar · quit from its icon</small></div>
+                <div class="lbl">Start at login<small>shortcuts and the top-bar icon keep working after you close this window</small></div>
                 <div class="ctl"><button class="toggle" role="switch" id="autostart" aria-checked="false" aria-label="Start at login"></button></div>
               </div>
               <div class="row">
-                <div class="lbl">Start minimized<small>only the top-bar icon at login</small></div>
+                <div class="lbl">Start minimized<small>only the top-bar icon at login · this window opens from it</small></div>
                 <div class="ctl"><button class="toggle" role="switch" id="autostartmin" aria-checked="false" aria-label="Start minimized"></button></div>
               </div>
             </div>
@@ -309,14 +337,40 @@
         </div>
       </div>
 
-      <div class="mini" aria-label="Mini player">
-        <button id="minititle" class="mini-title" title="Back to the player">
-          <span id="ministate" class="dot"></span><span id="minitext">Idle</span>
-        </button>
-        <button id="miniplay" class="mini-btn" aria-label="Play or pause"><svg class="s"><use href="#i-play-s"/></svg></button>
-        <button class="mini-btn" data-cmd='{"cmd":"stop"}' aria-label="Stop"><svg class="s"><use href="#i-stop-s"/></svg></button>
-      </div>
     </section>
+
+    <!-- ═══════════════════════ Media dock ═══════════════════════ -->
+    <footer class="dock" aria-label="Playback">
+      <div class="progress" title="Progress"><div id="bar"></div></div>
+      <form id="pageform" class="pageform" hidden>
+        <span>Go to page</span><input id="pageinput" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Page"><button type="submit" class="sbtn primary">Go</button><button type="button" id="pagecancel" class="sbtn ghost">Cancel</button>
+      </form>
+      <div class="dock-row">
+        <div class="dock-info">
+          <span id="ministate" class="dot"></span>
+          <div class="dock-text">
+            <button id="title" class="dock-title" title="Show the text">Nothing playing</button>
+            <div class="dock-meta"><span id="state" class="chip">idle</span><button id="pagebtn" class="linkbtn" title="Go to another page (G)" hidden></button><span id="pos"></span><span id="pct"></span><span id="engine"></span></div>
+          </div>
+        </div>
+        <div class="transport" role="group" aria-label="Playback controls">
+          <button class="tbtn" data-cmd='{"cmd":"seek_paragraph","paragraphs":-1}' title="Previous paragraph (Shift+←)" aria-label="Previous paragraph"><svg class="s"><use href="#i-pprev-s"/></svg></button>
+          <button class="tbtn" data-cmd='{"cmd":"seek","sentences":-1}' title="Previous sentence (←)" aria-label="Previous sentence"><svg class="s"><use href="#i-prev-s"/></svg></button>
+          <button id="play" class="tbtn main" title="Play / pause (Space)" aria-label="Play or pause"><svg class="s"><use href="#i-play-s"/></svg></button>
+          <button class="tbtn" data-cmd='{"cmd":"seek","sentences":1}' title="Next sentence (→)" aria-label="Next sentence"><svg class="s"><use href="#i-next-s"/></svg></button>
+          <button class="tbtn" data-cmd='{"cmd":"seek_paragraph","paragraphs":1}' title="Next paragraph (Shift+→)" aria-label="Next paragraph"><svg class="s"><use href="#i-pnext-s"/></svg></button>
+          <button class="tbtn" data-cmd='{"cmd":"stop"}' title="Stop (Esc)" aria-label="Stop"><svg class="s"><use href="#i-stop-s"/></svg></button>
+        </div>
+        <div class="dock-tune">
+          <div class="speed" role="group" aria-label="Speed">
+            <button id="slower" class="stepbtn" title="Slower (−)" aria-label="Slower">−</button>
+            <button id="rateval" class="rateval" title="Speed · click for normal speed">1.00×</button>
+            <button id="faster" class="stepbtn" title="Faster (+)" aria-label="Faster">+</button>
+          </div>
+          <label class="volume" title="Volume"><svg class="i"><use href="#i-voice"/></svg><input id="volume" type="range" min="0.1" max="1.5" step="0.05" aria-label="Volume"><output id="volval" class="val"></output></label>
+        </div>
+      </div>
+    </footer>
 
     <div id="toast" class="toast" role="status" hidden>
       <svg class="i" id="toasticon"><use href="#i-check"/></svg><span id="toasttext"></span>

@@ -109,6 +109,19 @@ async fn connect() -> Result<UnixStream, String> {
     Err("the Speak All daemon did not start (see ~/.cache/speak-all/daemon.log)".into())
 }
 
+/// Starts the daemon if needed, then whether its top-bar icon is up (given a moment to register).
+async fn daemon_tray_shown() -> bool {
+    for _ in 0..10 {
+        match daemon(json!({"cmd": "status"})).await {
+            Ok(r) if r["data"]["info"]["tray"].as_bool() == Some(true) => return true,
+            Ok(r) if r["data"]["info"]["tray"].is_null() => return false,
+            Err(_) => return false,
+            _ => tokio::time::sleep(Duration::from_millis(300)).await,
+        }
+    }
+    false
+}
+
 /// Send one request (e.g. `{"cmd":"status"}`) and return the daemon's `{ok, message, data}`.
 #[tauri::command]
 async fn daemon(request: Value) -> Result<Value, String> {
@@ -293,7 +306,7 @@ async fn install_offline_voice(provider: Option<String>, voice: Option<String>) 
     Ok(out.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
 }
 
-/// Daemon request for a menu choice (pop-up menu and tray).
+/// Daemon request for a pop-up menu choice.
 fn request_for(action: &str) -> Result<Value, String> {
     Ok(match action {
         "selection" => json!({"cmd": "read_selection"}),
@@ -371,8 +384,23 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// The window shows one local page, so WebKit's browser caches (in-memory resource cache,
+/// back/forward page cache) only cost memory.
+fn lighten(w: &tauri::WebviewWindow) {
+    let _ = w.with_webview(|pv| {
+        use webkit2gtk::{CacheModel, SettingsExt, WebContextExt, WebViewExt};
+        let v = pv.inner();
+        if let Some(ctx) = v.context() {
+            ctx.set_cache_model(CacheModel::DocumentViewer);
+        }
+        if let Some(st) = WebViewExt::settings(&v) {
+            st.set_enable_page_cache(false);
+        }
+    });
+}
+
 fn open_menu_window(app: &tauri::App) -> tauri::Result<()> {
-    WebviewWindowBuilder::new(app, "menu", WebviewUrl::App("menu.html".into()))
+    let w = WebviewWindowBuilder::new(app, "menu", WebviewUrl::App("menu.html".into()))
         .title("Speak All")
         .inner_size(240.0, 118.0)
         .resizable(false)
@@ -382,38 +410,7 @@ fn open_menu_window(app: &tauri::App) -> tauri::Result<()> {
         .center()
         .focused(true)
         .build()?;
-    Ok(())
-}
-
-/// Top-bar (AppIndicator) icon with the same choices, while the window is open.
-fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    let h = app.handle();
-    let menu = Menu::new(h)?;
-    for (id, label) in [("selection", "Speak selection"), ("cursor", "Speak from cursor"), ("toggle", "Pause / resume"), ("stop", "Stop")] {
-        menu.append(&MenuItem::with_id(h, id, label, true, None::<&str>)?)?;
-    }
-    menu.append(&PredefinedMenuItem::separator(h)?)?;
-    menu.append(&MenuItem::with_id(h, "show", "Open Speak All", true, None::<&str>)?)?;
-    menu.append(&MenuItem::with_id(h, "quit", "Quit", true, None::<&str>)?)?;
-    let mut tray = tauri::tray::TrayIconBuilder::with_id("speak-all").tooltip("Speak All").menu(&menu);
-    if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
-    }
-    tray.on_menu_event(|app, ev| match ev.id().as_ref() {
-        "show" => show_main(app),
-        "quit" => app.exit(0),
-        other => {
-            if let Ok(req) = request_for(other) {
-                tauri::async_runtime::spawn(async move {
-                    // Let the top-bar menu close so the reading window is active again.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let _ = daemon(req).await;
-                });
-            }
-        }
-    })
-    .build(app)?;
+    lighten(&w);
     Ok(())
 }
 
@@ -422,8 +419,13 @@ fn main() {
     let menu_mode = args.iter().any(|a| a == "--menu");
     // "Open with Speak All" / `speak-all-gui FILE|URL`: start reading it once the window is up.
     let initial = args.iter().find(|a| !a.starts_with('-')).cloned();
-    // Started at login with "Start minimized": only the top-bar icon, no window.
-    let minimized = args.iter().any(|a| a == "--minimized");
+    // Started at login with "Start minimized": the daemon shows the top-bar icon, so keep no
+    // window (and no web engine) in memory. Without an icon (turned off, or no AppIndicator
+    // host) there'd be no way back, so fall back to a minimized window.
+    let minimized = args.iter().any(|a| a == "--minimized") && !menu_mode && initial.is_none();
+    if minimized && tauri::async_runtime::block_on(daemon_tray_shown()) {
+        return;
+    }
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     if !menu_mode {
         // A second launch (app grid, "Open with") shows the running window instead.
@@ -445,15 +447,10 @@ fn main() {
                 open_menu_window(app)?;
                 return Ok(());
             }
-            let tray = build_tray(app);
-            if let Err(e) = &tray {
-                eprintln!("speak-all-gui: no tray icon: {e}");
-            }
             let main_cfg = app.config().app.windows.iter().find(|w| w.label == "main").cloned().ok_or("no main window in tauri.conf.json")?;
-            // Hidden needs the tray icon to bring it back; without one, start minimized instead.
-            let hide = minimized && tray.is_ok() && initial.is_none();
-            let w = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?.visible(!hide).build()?;
-            if minimized && !hide && initial.is_none() {
+            let w = WebviewWindowBuilder::from_config(app.handle(), &main_cfg)?.build()?;
+            lighten(&w);
+            if minimized {
                 let _ = w.minimize();
             }
             if let Some(arg) = initial.clone() {
@@ -468,16 +465,6 @@ fn main() {
                 });
             }
             Ok(())
-        })
-        // The window's close button hides it to the top-bar icon; Quit is in the icon's menu.
-        // Without a tray icon there'd be no way back, so it closes as usual.
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" && window.app_handle().tray_by_id("speak-all").is_some() {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
         })
         .invoke_handler(tauri::generate_handler![daemon, doctor, setup_hotkeys, install_offline_voice, hotkeys_list, hotkey_set, hotkey_undo, hotkey_reset, setup_accessibility, menu_action, autostart_get, autostart_set, chrome_status, chrome_setup, mouse_button, pointer_menu])
         .run(tauri::generate_context!())

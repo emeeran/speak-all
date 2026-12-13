@@ -11,6 +11,8 @@ Restart=on-failure
 RestartSec=2
 # The daemon needs the session's Wayland/X11, D-Bus (AT-SPI) and PipeWire environment.
 Environment=RUST_LOG=info
+# glibc otherwise keeps up to 8 malloc arenas per core: wasted memory for a small daemon.
+Environment=MALLOC_ARENA_MAX=2
 MemoryHigh=300M
 
 [Install]
