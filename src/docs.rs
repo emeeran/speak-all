@@ -2,6 +2,7 @@
 //! Headless extraction for the CLI and daemon; the reader window (TASKS M2) renders visually.
 
 use crate::books;
+use crate::ocr;
 use crate::config::TextCfg;
 use crate::text::Profile;
 use anyhow::{bail, Context, Result};
@@ -67,16 +68,16 @@ pub async fn load(target: &str, opts: &TextCfg) -> Result<Doc> {
     let plain = |title: String, text: String, profile: Profile| Doc { title, text, profile, key: key.clone(), final_url: None, pages: Vec::new() };
     let doc = match ext.as_str() {
         "md" | "markdown" => plain(stem, markdown_to_text(&decode_text(&bytes), &opts.code_blocks), Profile::Plain),
-        "epub" => epub_book(&bytes, skip)?.into_doc(stem, key.clone()),
+        "epub" => epub_book(&bytes, &key, skip).await?.into_doc(stem, key.clone()),
         "mobi" | "azw" | "azw3" | "prc" => mobi_book(path, skip)?.into_doc(stem, key.clone()),
-        "pdf" => pdf_book(path, skip).await?.into_doc(stem, key.clone()),
+        "pdf" => pdf_book(path, &key, skip).await?.into_doc(stem, key.clone()),
         "docx" => plain(stem, docx_text(&bytes)?, Profile::Document),
         "odt" => plain(stem, odt_text(&bytes)?, Profile::Document),
         "html" | "htm" | "xhtml" => plain(stem, html_to_text(&decode_text(&bytes)), Profile::Plain),
         _ => plain(stem, decode_text(&bytes), Profile::Plain),
     };
     if !doc.text.chars().any(|c| c.is_alphanumeric()) {
-        bail!("no readable text found in {target} (scanned PDF? OCR is not implemented yet)");
+        bail!("no readable text found in {target}{}", if crate::ocr::available() { "" } else { " (a scan? install tesseract-ocr to read scans: sudo apt install tesseract-ocr)" });
     }
     Ok(doc)
 }
@@ -303,7 +304,42 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// EPUB 2/3 in spine order (PRD D-2). DRM-protected books are detected and refused.
-pub fn epub_book(bytes: &[u8], skip_front_matter: bool) -> Result<Book> {
+pub async fn epub_book(bytes: &[u8], key: &str, skip_front_matter: bool) -> Result<Book> {
+    let (title, mut book, images, language) = epub_parse(bytes)?;
+    // Sections that are only pictures of pages (a scanned book): read the pictures.
+    if !images.is_empty() && ocr::available() {
+        let langs = ocr::languages(title.as_deref().unwrap_or(""), language.as_deref());
+        let (slots, files): (Vec<usize>, Vec<(String, Vec<u8>)>) = images.into_iter().unzip();
+        let texts = ocr::images(key, title.as_deref().unwrap_or("book"), files, &langs).await?;
+        let mut by_section: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+        for (slot, text) in slots.into_iter().zip(texts) {
+            by_section.entry(slot).or_default().push(text);
+        }
+        book.sections = book.sections.into_iter().enumerate().map(|(i, mut s)| {
+            if let Some(t) = by_section.remove(&i) {
+                s.text = format!("{}\n\n{}", s.text, t.join("\n\n"));
+            }
+            s
+        }).collect();
+    }
+    let start = if skip_front_matter { books::story_start(&book.sections, book.hint, FRONT_MATTER_MAX) } else { 0 };
+    Ok(Book { title, authors: book.authors, text: books::join_from(&book.sections, start), pages: book.labels })
+}
+
+struct EpubParts {
+    sections: Vec<books::Section>,
+    hint: Option<usize>,
+    authors: Vec<String>,
+    labels: Vec<String>,
+}
+
+static IMG_SRC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<(?:img\b[^>]*\bsrc|image\b[^>]*\bxlink:href)="([^"]+)""#).unwrap());
+static DC_LANGUAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<dc:language[^>]*>(.*?)</dc:language>").unwrap());
+
+/// Title, the book's parts, page images to recognise (section index, (name, bytes)) and its
+/// declared language.
+#[allow(clippy::type_complexity)]
+fn epub_parse(bytes: &[u8]) -> Result<(Option<String>, EpubParts, Vec<(usize, (String, Vec<u8>))>, Option<String>)> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     if z.by_name("META-INF/encryption.xml").is_ok() {
         let enc = zip_read(&mut z, "META-INF/encryption.xml").unwrap_or_default();
@@ -329,13 +365,29 @@ pub fn epub_book(bytes: &[u8], skip_front_matter: bool) -> Result<Book> {
             manifest.insert(id[1].to_string(), path);
         }
     }
+    let language = DC_LANGUAGE.captures(&opf).map(|c| c[1].trim().to_string());
     let mut labels = Vec::new();
     let mut sections = Vec::new();
     let mut paths = Vec::new();
+    let mut images = Vec::new();
     for tag in ITEMREF_TAG.find_iter(&opf).map(|m| m.as_str()) {
         let Some(path) = ATTR_IDREF.captures(tag).and_then(|r| manifest.get(&r[1]).cloned()) else { continue };
         if let Ok(html) = zip_read(&mut z, &path) {
             let text = html_to_text(&mark_pagebreaks(&html, &mut labels));
+            // A page that is a picture with (almost) no text: a scanned page. Covers stay
+            // out: they are only pictures of the title.
+            if text.split_whitespace().count() < 20 && !path.to_lowercase().contains("cover") {
+                let dir = path.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
+                for src in IMG_SRC.captures_iter(&html) {
+                    let file = resolve(&dir, &src[1]);
+                    let mut data = Vec::new();
+                    if let Ok(mut f) = z.by_name(&file) {
+                        if f.read_to_end(&mut data).is_ok() && data.len() > 20_000 {
+                            images.push((sections.len(), (file.clone(), data)));
+                        }
+                    }
+                }
+            }
             let aside = tag.contains(r#"linear="no""#);
             let name = format!("{path} {}", ATTR_IDREF.captures(tag).map(|r| r[1].to_string()).unwrap_or_default());
             sections.push(books::Section { name, text, aside });
@@ -351,8 +403,7 @@ pub fn epub_book(bytes: &[u8], skip_front_matter: bool) -> Result<Book> {
         })
         .or_else(|| GUIDE_TEXT.find(&opf).and_then(|r| ATTR_HREF.captures(r.as_str())).map(|h| resolve(&base, &h[1])));
     let hint = landmark.and_then(|l| paths.iter().position(|p| *p == l));
-    let start = if skip_front_matter { books::story_start(&sections, hint, FRONT_MATTER_MAX) } else { 0 };
-    Ok(Book { title, authors, text: books::join_from(&sections, start), pages: labels })
+    Ok((title, EpubParts { sections, hint, authors, labels }, images, language))
 }
 
 static DOCX_PARA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</w:p>").unwrap());
@@ -427,7 +478,7 @@ pub fn mobi_book(path: &Path, skip_front_matter: bool) -> Result<Book> {
 
 /// PDF via poppler's `pdftotext`, with repeated header/footer and page-number removal (PRD D-1).
 /// Pages are the PDF's own. A long PDF with its title and author set is read as a book.
-pub async fn pdf_book(path: &Path, skip_front_matter: bool) -> Result<Book> {
+pub async fn pdf_book(path: &Path, key: &str, skip_front_matter: bool) -> Result<Book> {
     let out = tokio::process::Command::new("pdftotext")
         .args(["-enc", "UTF-8"])
         .arg(path)
@@ -439,6 +490,28 @@ pub async fn pdf_book(path: &Path, skip_front_matter: bool) -> Result<Book> {
         bail!("pdftotext failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let paged = String::from_utf8_lossy(&out.stdout);
+    let (title, authors) = pdf_info(path).await;
+    // Scanned pages, and pages whose fonts don't map to Unicode, are read with OCR.
+    let mut raw: Vec<String> = paged.split('\u{c}').map(str::to_string).collect();
+    if raw.last().is_some_and(|p| p.trim().is_empty()) {
+        raw.pop();
+    }
+    let todo = ocr::pages_to_read(&raw);
+    let paged = if todo.is_empty() {
+        paged.into_owned()
+    } else if !ocr::available() {
+        tracing::warn!("{} pages need OCR, but tesseract is not installed (sudo apt install tesseract-ocr)", todo.len());
+        paged.into_owned()
+    } else {
+        let sample: String = format!("{} {}", title.clone().unwrap_or_default(), todo.iter().take(5).map(|&i| raw[i].as_str()).collect::<String>());
+        let langs = ocr::languages(&sample, None);
+        let name = title.clone().unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or("document").to_string());
+        tracing::info!("OCR: {} of {} pages ({langs})", todo.len(), raw.len());
+        for (i, text) in ocr::pdf_pages(path, key, &name, &todo, &langs).await? {
+            raw[i] = text;
+        }
+        raw.join("\u{c}")
+    };
     let pages = strip_headers_footers(&paged);
     let labels: Vec<String> = (1..=pages.len()).map(|n| n.to_string()).collect();
     let sections: Vec<books::Section> = pages
@@ -446,7 +519,6 @@ pub async fn pdf_book(path: &Path, skip_front_matter: bool) -> Result<Book> {
         .enumerate()
         .map(|(i, p)| books::Section { name: String::new(), text: format!("{} {p}", books::page_mark(i)), aside: false })
         .collect();
-    let (title, authors) = pdf_info(path).await;
     let is_book = sections.len() >= 20 && title.is_some() && !authors.is_empty();
     let start = if skip_front_matter && is_book { books::story_start_by_heading(&sections, FRONT_MATTER_MAX) } else { 0 };
     // Pages are joined like lines: a sentence may run on to the next page.
@@ -530,7 +602,7 @@ pub async fn load_url(url: &str) -> Result<Doc> {
     if ctype.contains("pdf") || url.to_lowercase().ends_with(".pdf") {
         let tmp = std::env::temp_dir().join(format!("speak-all-{key}.pdf"));
         std::fs::write(&tmp, &bytes)?;
-        let book = pdf_book(&tmp, true).await;
+        let book = pdf_book(&tmp, &key, true).await;
         let _ = std::fs::remove_file(&tmp);
         let mut doc = book?.into_doc(url.to_string(), key);
         doc.final_url = final_url;
@@ -606,3 +678,4 @@ mod tests {
         assert_eq!(decode_text(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
     }
 }
+

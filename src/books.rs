@@ -174,6 +174,16 @@ static FRONT_NAME: LazyLock<Regex> = LazyLock::new(|| {
 static FRONT_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\W*(table of contents|contents|copyright|dedication|acknowledge?ments|also by|by the same author|(more )?praise for|about the (author|publisher)|foreword|preface|epigraph|title page|cover|list of (abbreviations|illustrations|figures|maps|tables)|abbreviations|(a )?note (from|to) the (publisher|reader)|publisher.?s note|other books by|books by)\b").unwrap()
 });
+/// Front matter in Indian languages: contents, preface, foreword, dedication, thanks,
+/// publisher's note (Tamil, Hindi, Bengali, Telugu, Kannada, Malayalam).
+static FRONT_TEXT_INDIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\W*(பொருளடக்கம்|உள்ளடக்கம்|முன்னுரை|அணிந்துரை|சமர்ப்பணம்|நன்றியுரை|நன்றி|பதிப்புரை|பதிப்பாளர் குறிப்பு|विषय सूची|अनुक्रम|प्रस्तावना|भूमिका|समर्पण|आभार|সূচিপত্র|ভূমিকা|উৎসর্গ|విషయ సూచిక|ముందుమాట|ಪರಿವಿಡಿ|ಮುನ್ನುಡಿ|ഉള്ളടക്കം|ആമുഖം)").unwrap()
+});
+/// "அத்தியாயம் 1", "முதல் அத்தியாயம்", "अध्याय 1", "পরিচ্ছেদ ১"…: anywhere in a short line
+/// ("புது வெள்ளம் - அத்தியாயம் 1"). Digits in Latin or the script's own numerals.
+static CHAPTER_ONE_INDIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(அத்தியாயம்|அதிகாரம்|पाठ|अध्याय|অধ্যায়|পরিচ্ছেদ|అధ్యాయం|ಅಧ್ಯಾಯ|അധ്യായം|ਅਧਿਆਇ|અધ્યાય)\s*[-–:.]?\s*(1|௧|१|১|౧|೧|൧|੧|૧|ஒன்று|एक)(\D|$)|(முதல்|पहला|প্রথম|మొదటి|ಮೊದಲ|ഒന്നാം)\s+(அத்தியாயம்|अध्याय|অধ্যায়|అధ్యాయం|ಅಧ್ಯಾಯ|അധ്യായം)").unwrap()
+});
 static RIGHTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)all rights reserved|\bisbn\b|first published|©|copyright \d{4}").unwrap());
 static CHAPTER_ONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\W*((chapter|ch\.)\s+(1|one|i)\b|prologue\b|part\s+(1|one|i)\b|book\s+(1|one|i)\b|1\.?\s*$|i\.?\s*$|one\.?\s*$)").unwrap()
@@ -191,7 +201,7 @@ fn words(text: &str) -> usize {
 fn starts_story(s: &Section) -> bool {
     // Lines, not paragraphs: PDF pages have only line breaks.
     let lines = s.text.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || is_mark(c))).filter(|l| !l.is_empty());
-    lines.take(2).any(|l| CHAPTER_ONE.is_match(l) && l.len() < 80) && words(&s.text) >= 60 && !is_contents(s)
+    lines.take(2).any(|l| (CHAPTER_ONE.is_match(l) || CHAPTER_ONE_INDIC.is_match(l)) && l.chars().count() < 80) && words(&s.text) >= 60 && !is_contents(s)
 }
 
 static ENDS_IN_PAGE_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\s|\.)(\d{1,4}|[ivxlc]{1,7})\s*$").unwrap());
@@ -200,7 +210,7 @@ static ENDS_IN_PAGE_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)
 fn is_contents(s: &Section) -> bool {
     let lines: Vec<&str> = s.text.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || is_mark(c))).filter(|l| !l.is_empty()).collect();
     let numbered = lines.iter().filter(|l| ENDS_IN_PAGE_NUMBER.is_match(l) && l.len() < 90).count();
-    lines.first().is_some_and(|l| FRONT_TEXT.is_match(l)) || (lines.len() >= 5 && numbered * 2 >= lines.len())
+    lines.first().is_some_and(|l| FRONT_TEXT.is_match(l) || FRONT_TEXT_INDIC.is_match(l)) || (lines.len() >= 5 && numbered * 2 >= lines.len())
 }
 
 /// The first page that opens a chapter one (PDF pages: a foreword runs over pages that each
@@ -216,7 +226,7 @@ fn is_front(s: &Section) -> bool {
     let short_lines = paras.iter().filter(|p| p.chars().count() < 70).count();
     s.aside
         || FRONT_NAME.is_match(&s.name)
-        || paras.first().is_some_and(|p| FRONT_TEXT.is_match(p))
+        || paras.first().is_some_and(|p| FRONT_TEXT.is_match(p) || FRONT_TEXT_INDIC.is_match(p))
         || (w < 400 && RIGHTS.is_match(&s.text))
         // A table of contents: a list of short lines.
         || (paras.len() >= 5 && short_lines * 10 >= paras.len() * 8 && w < 1500)
@@ -270,10 +280,18 @@ fn spoken_authors(authors: &[String]) -> Vec<String> {
 pub fn announcement(title: &str, authors: &[String]) -> String {
     let authors = &spoken_authors(authors)[..];
     let title = title.trim().trim_end_matches('.');
-    let by = match authors {
+    // "By" only before names in Latin script: "பொன்னியின் செல்வன். கல்கி." reads naturally,
+    // an English word in the middle of Tamil does not.
+    let latin = authors.iter().any(|a| a.chars().any(|c| c.is_ascii_alphabetic()));
+    let names = match authors {
         [] => String::new(),
-        [a] => format!("\n\nBy {a}."),
-        [rest @ .., last] => format!("\n\nBy {} and {last}.", rest.join(", ")),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{}{}{last}", rest.join(", "), if latin { " and " } else { ", " }),
+    };
+    let by = match (names.is_empty(), latin) {
+        (true, _) => String::new(),
+        (false, true) => format!("\n\nBy {names}."),
+        (false, false) => format!("\n\n{names}."),
     };
     if title.is_empty() && by.is_empty() { String::new() } else { format!("{title}.{by}\n\n") }
 }
@@ -344,6 +362,18 @@ mod tests {
         pages[2] = sec("", "Contents\nForeword ix\nChapter 1 Why Bother? 1\nChapter 2 What It Is 9\nChapter 3 What It Isn't 17\nChapter 4 Attitude 25");
         pages[5] = sec("", &format!("CHAPTER 1\nMeditation: Why Bother?\n{}", body(30)));
         assert_eq!(story_start_by_heading(&pages, 0.3), 5);
+    }
+
+    #[test]
+    fn tamil_books_start_at_the_first_chapter() {
+        let tamil = "ஆதி அந்தமில்லாத கால வெள்ளத்தில் கற்பனை ஓடத்தில் ஏறி நம்முடன் சிறிது நேரம் பிரயாணம் செய்யுமாறு நேயர்களை அழைக்கிறோம். ".repeat(8);
+        let mut pages: Vec<Section> = (0..30).map(|_| sec("", &format!("பொன்னியின் செல்வன்\n{tamil}"))).collect();
+        pages[1] = sec("", "பொருளடக்கம்\n1. புது வெள்ளம் - அத்தியாயம் 1\n2. புது வெள்ளம் - அத்தியாயம் 2\n3. புது வெள்ளம் - அத்தியாயம் 3\n4. அத்தியாயம் 4\n5. அத்தியாயம் 5");
+        pages[4] = sec("", &format!("புது வெள்ளம் - அத்தியாயம் 1\nஆடித்திருநாள்\n{tamil}"));
+        assert_eq!(story_start_by_heading(&pages, 0.3), 4);
+        let epub = vec![sec("a.xhtml", "முன்னுரை\n\nஇந்த நூல் எழுதப்பட்ட கதை."), sec("b.xhtml", &format!("முதல் அத்தியாயம்\n\n{tamil}"))];
+        assert_eq!(story_start(&epub, None, 0.5), 1);
+        assert_eq!(announcement("பொன்னியின் செல்வன்", &["கல்கி".into()]), "பொன்னியின் செல்வன்.\n\nகல்கி.\n\n");
     }
 
     #[test]

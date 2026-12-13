@@ -319,7 +319,7 @@ Needs access to a GPU machine for testing. **Not required for the dev machine**,
 | ID | Task | Req | Pri |
 |---|---|---|---|
 | [ ] B-01 | Audiobook export (M4B with chapters, MP3, Opus) in the background | D-11 | P2 |
-| [ ] B-02 | OCR for scanned PDF pages and screen regions (Tesseract or ONNX OCR, local) | D-10, story 15 | P2 |
+| [~] B-02 | OCR for scanned PDF pages and screen regions (Tesseract or ONNX OCR, local) — done for PDFs (scanned pages, and fonts that garble Indic text) and image-only EPUB pages; screen regions not yet | D-10, story 15 | P2 |
 | [ ] B-03 | Listening queue across documents and URLs | story 16 | P2 |
 | [ ] B-04 | Additional formats: DOCX, ODT, HTML, FB2, CBZ | D-9 | P2 |
 | [ ] B-05 | GNOME Shell companion extension (PRIMARY over D-Bus) | §7.2-5 | P1 |

@@ -98,6 +98,8 @@ pub struct Daemon {
     last_capture: Mutex<Option<(String, Instant)>>,
     rate: Arc<Mutex<f32>>,
     next_id: AtomicU64,
+    /// Bumped by every start and stop: a document still loading checks it before it starts.
+    activity: AtomicU64,
 }
 
 fn positions_path() -> std::path::PathBuf {
@@ -312,6 +314,7 @@ impl Daemon {
             last_capture: Mutex::new(None),
             rate: Arc::new(Mutex::new(rate)),
             next_id: AtomicU64::new(1),
+            activity: AtomicU64::new(0),
         })
     }
 
@@ -343,6 +346,49 @@ impl Daemon {
             pages: Vec::new(),
             pages_exact: false,
         }
+    }
+
+    /// Open a document and start reading it, unless the user started or stopped something
+    /// else since `before` (a slow OCR'd book arriving late must not interrupt).
+    async fn open(self: &Arc<Self>, target: String, from_start: bool, page: Option<String>, before: u64) -> Response {
+        let cfg = self.cfg();
+        let mut doc = match docs::load(&target, &cfg.text).await {
+            Ok(d) => d,
+            Err(e) => return Response::err(e.to_string()),
+        };
+        let saved = if from_start { 0 } else { saved_offset(&load_positions(), &doc.key, &target) };
+        let origin = Self::doc_origin("document", &target, &doc);
+        let labels = std::mem::take(&mut doc.pages);
+        let title = doc.title.clone();
+        let mut prep = self.prepare(&doc.text, doc.profile, doc.title, origin, Some((doc.key, target)), true);
+        (prep.pages, prep.pages_exact) = books::paginate(&prep.text, &prep.page_marks, &labels);
+        let (offset, note) = match page.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(want) => match books::page_offset(&prep.pages, want) {
+                Ok(o) => (o, format!(" (from page {want}{})", if prep.pages_exact { "" } else { ", estimated" })),
+                Err(e) => return Response::err(e),
+            },
+            None => {
+                let o = saved.min(prep.text.len());
+                (o, if o > 0 { " (resumed)".to_string() } else { String::new() })
+            }
+        };
+        if self.activity.load(Ordering::SeqCst) != before {
+            notify("Speak All", &format!("{title} is ready · open it again to read"));
+            return Response::ok(format!("{title} is ready"));
+        }
+        let (count, exact) = (prep.pages.len(), prep.pages_exact);
+        let mut r = self.start(prep, offset).await;
+        if r.ok {
+            r.message.push_str(&note);
+            r = r.with(serde_json::json!({"pages": count, "pages_exact": exact}));
+        }
+        r
+    }
+
+    /// Stop on the user's request: a document still loading must not start afterwards.
+    async fn stop_and_mark(&self) -> Option<Session> {
+        self.activity.fetch_add(1, Ordering::SeqCst);
+        self.stop_session().await
     }
 
     async fn stop_session(&self) -> Option<Session> {
@@ -390,6 +436,7 @@ impl Daemon {
         let pieces = pieces_from(&prep.text, &sentences, first_idx, &cfg);
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.activity.fetch_add(1, Ordering::SeqCst);
         let shared = player::Shared::new(cfg.voice.volume);
         // Until audio starts, the position is the start sentence (so seek/status/resume are right).
         shared.progress.lock().unwrap().doc_offset = sentences[first_idx].start;
@@ -562,6 +609,7 @@ impl Daemon {
                 "piper": {"installed": self.router.piper.installed(), "loaded": self.router.piper.loaded(), "voices": self.router.piper.voices()},
             },
             "breakers": self.router.breaker_report(),
+            "ocr": crate::ocr::progress(),
         });
         let Some(s) = g.as_ref() else {
             return Response::ok("idle").with(serde_json::json!({"state": "idle", "info": common}));
@@ -716,33 +764,32 @@ impl Daemon {
                 }
             }
             Request::Open { target, from_start, page } => {
-                let cfg = self.cfg();
-                let mut doc = match docs::load(&target, &cfg.text).await {
-                    Ok(d) => d,
-                    Err(e) => return Response::err(e.to_string()),
-                };
-                let saved = if from_start { 0 } else { saved_offset(&load_positions(), &doc.key, &target) };
-                let origin = Self::doc_origin("document", &target, &doc);
-                let labels = std::mem::take(&mut doc.pages);
-                let mut prep = self.prepare(&doc.text, doc.profile, doc.title, origin, Some((doc.key, target)), true);
-                (prep.pages, prep.pages_exact) = books::paginate(&prep.text, &prep.page_marks, &labels);
-                let (offset, note) = match page.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-                    Some(want) => match books::page_offset(&prep.pages, want) {
-                        Ok(o) => (o, format!(" (from page {want}{})", if prep.pages_exact { "" } else { ", estimated" })),
-                        Err(e) => return Response::err(e),
-                    },
-                    None => {
-                        let o = saved.min(prep.text.len());
-                        (o, if o > 0 { " (resumed)".to_string() } else { String::new() })
+                // A book that needs OCR takes minutes the first time: answer now, finish in
+                // the background, and start reading when it's ready, unless something else
+                // was started or stopped meanwhile.
+                let before = self.activity.load(Ordering::SeqCst);
+                let me = self.clone();
+                let t = target.clone();
+                let mut task = tokio::spawn(async move { me.open(t, from_start, page, before).await });
+                match tokio::time::timeout(std::time::Duration::from_secs(4), &mut task).await {
+                    Ok(r) => r.unwrap_or_else(|e| Response::err(e.to_string())),
+                    Err(_) => {
+                        let name = target.rsplit('/').next().unwrap_or(&target).to_string();
+                        let failed = name.clone();
+                        tokio::spawn(async move {
+                            if let Ok(r) = task.await {
+                                if !r.ok {
+                                    notify("Speak All", &format!("Could not read {failed}: {}", r.message));
+                                }
+                            }
+                        });
+                        let what = match crate::ocr::progress() {
+                            Some(p) => format!("Recognising the text of {} ({} pages, OCR)", p.title, p.total),
+                            None => format!("Preparing {name}"),
+                        };
+                        Response::ok(format!("{what} · reading starts when it's ready"))
                     }
-                };
-                let (count, exact) = (prep.pages.len(), prep.pages_exact);
-                let mut r = self.start(prep, offset).await;
-                if r.ok {
-                    r.message.push_str(&note);
-                    r = r.with(serde_json::json!({"pages": count, "pages_exact": exact}));
                 }
-                r
             }
             Request::Recent => {
                 let mut list: Vec<Position> = load_positions().0.into_values().filter(|p| p.target.is_some()).collect();
@@ -785,7 +832,7 @@ impl Daemon {
                 Some(false) => Response::ok("Resumed"),
                 None => Response::err("Not reading"),
             },
-            Request::Stop => match self.stop_session().await {
+            Request::Stop => match self.stop_and_mark().await {
                 Some(_) => Response::ok("Stopped"),
                 None => Response::ok("Not reading"),
             },

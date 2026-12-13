@@ -12,6 +12,7 @@ mod hotkeys;
 mod ipc;
 mod mouse;
 mod native_host;
+mod ocr;
 mod pointer_menu;
 mod setup;
 mod text;

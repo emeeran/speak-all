@@ -28,8 +28,8 @@ is reported instead.
 ### Desktop app (.deb)
 
 ```sh
-scripts/build-deb.sh                                   # → dist/speak-all_0.4.1_amd64.deb
-sudo apt install ./dist/speak-all_0.4.1_amd64.deb
+scripts/build-deb.sh                                   # → dist/speak-all_0.4.2_amd64.deb
+sudo apt install ./dist/speak-all_0.4.2_amd64.deb
 ```
 
 The package installs the **Speak All** window (`speak-all-gui`, in the app menu and in
@@ -108,6 +108,19 @@ speak-all rate 1.5
 speak-all voices en-GB                   # list Edge voices
 speak-all clear-cache
 ```
+
+Books (EPUB, MOBI/AZW3, and PDFs with a title and author) start with the title and author, then
+chapter 1: the cover, copyright, contents, dedication and foreword are skipped. Chapter headings
+are recognised in English and in Indian languages (அத்தியாயம் 1, अध्याय 1…). `--page 42` starts at
+a page: the printed page when the EPUB records it, the PDF's page, or an estimated page of about
+250 words. Turn skipping off with `skip_front_matter = false` under `[text]`.
+
+Scanned PDFs, PDFs whose fonts garble the text (common for Tamil and other Indian scripts) and
+EPUBs made of page images are read with OCR (`sudo apt install tesseract-ocr`). The language
+comes from the script; missing language models are downloaded once to
+`~/.local/share/speak-all/tessdata`. Recognised pages are kept in `~/.cache/speak-all/ocr`, so a
+book is recognised only once; a long book takes a few minutes the first time, and reading starts
+when it's ready.
 
 Other desktops: `speak-all setup-hotkeys` prints snippets for Hyprland, Sway, niri and KDE.
 

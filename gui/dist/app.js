@@ -184,12 +184,18 @@ function render(s) {
   setPlayIcon($("miniplay"), state);
 
   if (state === "idle") {
-    $("minitext").textContent = "Idle";
-    $("bar").style.width = "0";
-    $("pct").textContent = "";
+    const ocr = info.ocr;
+    $("minitext").textContent = ocr ? `Recognising ${ocr.title}…` : "Idle";
+    $("bar").style.width = ocr ? Math.round((ocr.done * 100) / Math.max(1, ocr.total)) + "%" : "0";
+    $("pct").textContent = ocr ? Math.round((ocr.done * 100) / Math.max(1, ocr.total)) + "%" : "";
     $("engine").textContent = "";
-    $("pos").textContent = "";
+    $("pos").textContent = ocr ? `${ocr.done} of ${ocr.total} pages · reading starts when it's ready` : "";
     $("pagebtn").hidden = true;
+    if (ocr) {
+      $("title").textContent = ocr.title;
+      $("sentence").textContent = "Recognising the text of this book (OCR). This happens once; it's kept for next time.";
+      $("state").textContent = "preparing";
+    }
     return;
   }
   $("title").textContent = d.title || "";
