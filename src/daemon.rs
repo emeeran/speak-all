@@ -294,11 +294,11 @@ async fn render(router: &Router, chunk_text: &str, o: RenderOpts<'_>) -> Result<
     }
     let req = ChunkRequest { text: &synth_text, lang: &lang, rate: o.rate, local_only, first: o.first, cacheable: o.cacheable && !secret };
     let s = router.synthesize(&req).await?;
-    let Speech::Pcm { samples, mut words } = s.speech;
+    let Speech::Pcm { mut samples, mut words } = s.speech;
     let lead_trim = samples.iter().position(|x| x.abs() > 0.004).unwrap_or(0).saturating_sub((SAMPLE_RATE / 50) as usize);
-    let trimmed = audio::trim_silence(&samples, 20).to_vec();
+    audio::trim_silence(&mut samples, 20);
     let shift_ms = lead_trim as f64 / SAMPLE_RATE as f64 * 1000.0;
-    let mut pcm = if (s.stretch - 1.0).abs() > 0.02 { time_stretch(&trimmed, SAMPLE_RATE, s.stretch) } else { trimmed };
+    let mut pcm = if (s.stretch - 1.0).abs() > 0.02 { time_stretch(&samples, SAMPLE_RATE, s.stretch) } else { samples };
     audio::normalize_loudness(&mut pcm, 0.1);
     let f = s.stretch.max(0.1) as f64;
     for w in words.iter_mut() {
@@ -313,11 +313,13 @@ async fn render(router: &Router, chunk_text: &str, o: RenderOpts<'_>) -> Result<
 }
 
 pub fn notify(title: &str, body: &str) {
+    // Reap the notifier when it exits, so no dead entry is left in the process table.
     let _ = std::process::Command::new("notify-send")
         .args(["-a", "Speak All", "-i", "audio-speakers", "-t", "4000", title, body])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+        .map(|mut child| std::thread::spawn(move || child.wait()));
 }
 
 /// Short title for status/notifications; never echoes secrets.
@@ -428,7 +430,7 @@ impl Daemon {
     async fn stop_session(&self) -> Option<Session> {
         let s = self.session.lock().await.take();
         if let Some(s) = &s {
-            s.shared.stop.store(true, Ordering::SeqCst);
+            s.shared.request_stop();
             s.producer.abort();
             self.save_session_position(s, None);
         }
@@ -490,7 +492,7 @@ impl Daemon {
         let cacheable = prep.cacheable;
         let producer = tokio::spawn(async move {
             for (i, (a, b, para_end)) in pieces.into_iter().enumerate() {
-                if sh.stop.load(Ordering::SeqCst) {
+                if sh.stopped() {
                     break;
                 }
                 let r = *rate.lock().unwrap();
@@ -655,7 +657,7 @@ impl Daemon {
             return Response::ok("idle").with(serde_json::json!({"state": "idle", "info": common}));
         };
         let p = s.shared.progress.lock().unwrap().clone();
-        let paused = s.shared.paused.load(Ordering::SeqCst);
+        let paused = s.shared.paused();
         let off = p.current_offset();
         let idx = Self::sentence_at(&s.sentences, off);
         let sent = s.sentences.get(idx).map(|x| s.prepared.text[x.start..x.end].to_string()).unwrap_or_default();
@@ -694,8 +696,8 @@ impl Daemon {
         if s.shared.progress.lock().unwrap().finished {
             return None;
         }
-        let now = !s.shared.paused.load(Ordering::SeqCst);
-        s.shared.paused.store(now, Ordering::SeqCst);
+        let now = !s.shared.paused();
+        s.shared.set_paused(now);
         Some(now)
     }
 
@@ -871,7 +873,7 @@ impl Daemon {
                 let g = self.session.lock().await;
                 match g.as_ref() {
                     Some(s) => {
-                        s.shared.paused.store(true, Ordering::SeqCst);
+                        s.shared.set_paused(true);
                         Response::ok("Paused")
                     }
                     None => Response::err("Not reading"),
@@ -881,7 +883,7 @@ impl Daemon {
                 let g = self.session.lock().await;
                 match g.as_ref() {
                     Some(s) => {
-                        s.shared.paused.store(false, Ordering::SeqCst);
+                        s.shared.set_paused(false);
                         Response::ok("Resumed")
                     }
                     None => Response::err("Not reading"),

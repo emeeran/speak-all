@@ -609,19 +609,93 @@ pub async fn load_url(url: &str) -> Result<Doc> {
         return Ok(doc);
     }
     let html = decode_text(&bytes);
-    let mut r = dom_smoothie::Readability::new(html.as_str(), Some(url), None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let article = r.parse().map_err(|_| anyhow::anyhow!("could not find article text; this page may need JavaScript. Open it in your browser and use the extension"))?;
-    let text = html_to_text(&article.content);
-    let text = if text.trim().is_empty() { article.text_content.to_string() } else { text };
-    if text.split_whitespace().count() < 30 {
-        bail!("could not find article text; this page may need JavaScript. Open it in your browser and use the extension");
+    let (title, text) = article(&html, Some(url)).map_err(|_| anyhow::anyhow!("could not find article text; this page may need JavaScript. Open it in your browser and use the extension"))?;
+    Ok(Doc { title, text, profile: Profile::Plain, key, final_url, pages: Vec::new() })
+}
+
+/// A web page's article, as Readability finds it: (title, text). The text starts with the
+/// title and leaves out menus, sidebars, share buttons, comments and footers.
+pub fn article(html: &str, url: Option<&str>) -> Result<(String, String)> {
+    let parsed = match dom_smoothie::Readability::new(html, url, None) {
+        Ok(mut r) => r.parse(),
+        // An address Readability does not accept only costs it the links' base.
+        Err(_) => dom_smoothie::Readability::new(html, None, None).map_err(|e| anyhow::anyhow!("{e:?}"))?.parse(),
+    };
+    let article = parsed.map_err(|e| anyhow::anyhow!("no article found: {e:?}"))?;
+    let body = html_to_text(&article.content);
+    let body = if body.trim().is_empty() { article.text_content.to_string() } else { body };
+    if body.split_whitespace().count() < 30 {
+        bail!("no article found");
     }
-    Ok(Doc { title: article.title, text, profile: Profile::Plain, key, final_url, pages: Vec::new() })
+    let title = heading_title(html, &article.title);
+    let text = if title.is_empty() || starts_with_title(&body, &title) { body } else { format!("{title}\n\n{body}") };
+    Ok((title, text))
+}
+
+static H1: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<h1\b[^>]*>(.*?)</h1>").unwrap());
+
+/// The article's title as the page's own heading gives it. Readability keeps a short title's
+/// site name ("Rivers of the North | Daily Planet"); the page's `<h1>` within that title is
+/// the article's name alone. A page without a title is named by its first `<h1>`.
+fn heading_title(html: &str, title: &str) -> String {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = norm(title);
+    let lower = title.to_lowercase();
+    let mut headings = H1.captures_iter(html).map(|c| norm(&html_to_text(&c[1]))).filter(|h| !h.is_empty());
+    if title.is_empty() {
+        // A page without a <title>: its first heading.
+        return headings.next().unwrap_or_default();
+    }
+    headings.find(|h| h.split_whitespace().count() >= 2 && lower.contains(&h.to_lowercase())).unwrap_or(title)
+}
+
+/// Whether the text's first line already is the title (some pages keep their heading in the
+/// article), compared without case or spacing.
+fn starts_with_title(text: &str, title: &str) -> bool {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    norm(first) == norm(title)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE: &str = r##"<html><head><title>Rivers of the North | Daily Planet News</title></head><body>
+<header><nav><a href="/">Home</a> <a href="/world">World</a> <a href="/sport">Sport</a> <a href="/login">Sign in</a></nav></header>
+<div class="breadcrumbs"><a href="/">Home</a> › <a href="/science">Science</a></div>
+<main>
+<h1>Rivers of the North</h1>
+<div class="share"><a href="#">Share on Facebook</a> <a href="#">Share on X</a></div>
+<article>
+<p>The northern rivers carry meltwater from the mountains to the sea every spring, and the people who live along their banks have watched them change over many generations.</p>
+<p>Scientists measuring the flow this year found that the floods arrived three weeks earlier than they did a century ago, which changes how farmers plan their planting.</p>
+<p>Fishermen say the salmon now run at different times, and the villages downstream are building new walls to hold back the higher water that comes with the early thaw.</p>
+</article>
+<aside><h3>Most read</h3><ul><li><a href="/a">Ten cheap holidays</a></li><li><a href="/b">Celebrity weds</a></li></ul></aside>
+</main>
+<footer>© Daily Planet · Privacy · Cookies · Contact us</footer>
+</body></html>"##;
+
+    #[test]
+    fn web_article_starts_at_its_title() {
+        let (title, text) = article(PAGE, Some("https://example.org/rivers")).unwrap();
+        assert_eq!(title, "Rivers of the North");
+        assert!(text.starts_with("Rivers of the North\n\nThe northern rivers"), "{text}");
+        for junk in ["Sign in", "Science", "Share on", "Most read", "Celebrity", "Cookies"] {
+            assert!(!text.contains(junk), "{junk} should be left out: {text}");
+        }
+        // A heading already at the start of the article is not said twice.
+        assert!(starts_with_title("  Rivers of  the north\nThe rivers…", "Rivers of the North"));
+        assert!(!starts_with_title("The rivers…", "Rivers of the North"));
+        // The site name goes only when the page's heading shows where the title ends.
+        assert_eq!(heading_title("<h1>Rivers of the <em>North</em></h1>", "Rivers of the North - Planet"), "Rivers of the North");
+        assert_eq!(heading_title("<h1>Menu</h1>", "Rivers of the North - Planet"), "Rivers of the North - Planet");
+        assert_eq!(heading_title("<h1></h1><h1>Big News</h1>", ""), "Big News");
+        // A bad address still gives the article; a page without one is an error.
+        assert!(article(PAGE, Some("not a url")).is_ok());
+        assert!(article("<html><body><nav>Home</nav></body></html>", None).is_err());
+    }
 
     #[test]
     fn markdown() {

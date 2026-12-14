@@ -222,8 +222,44 @@ async fn tesseract(image: &Path, tessdata: &Path, langs: &str) -> Result<String>
     Ok(tidy(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Recognised text kept for re-reads; a scanned book is a few hundred kB of it.
+const CACHE_MAX_BYTES: u64 = 64 << 20;
+
 fn cache_dir(key: &str) -> PathBuf {
     crate::config::cache_dir().join("ocr").join(key)
+}
+
+/// Make the cache directory for `key`, mark it used, and delete the least recently used
+/// documents' text while the OCR cache is over its limit.
+fn open_cache(key: &str) -> Result<PathBuf> {
+    let dir = cache_dir(key);
+    std::fs::create_dir_all(&dir)?;
+    let _ = std::fs::File::open(&dir).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    prune(dir.parent().unwrap_or(&dir), &dir, CACHE_MAX_BYTES);
+    Ok(dir)
+}
+
+fn prune(root: &Path, keep: &Path, max: u64) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    let mut docs: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path() != keep)
+        .map(|e| {
+            let size = std::fs::read_dir(e.path()).map(|f| f.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+            let used = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            (used, size, e.path())
+        })
+        .collect();
+    let mut total: u64 = docs.iter().map(|d| d.1).sum();
+    docs.sort_by_key(|d| d.0);
+    for (_, size, path) in docs {
+        if total <= max {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total -= size;
+        }
+    }
 }
 
 fn workers() -> usize {
@@ -253,8 +289,7 @@ impl Drop for Job {
 /// Recognise these PDF pages (0-based). Returns (page, text) for each page read.
 pub async fn pdf_pages(pdf: &Path, key: &str, title: &str, pages: &[usize], langs: &str) -> Result<Vec<(usize, String)>> {
     let tessdata = models(langs).await?;
-    let dir = cache_dir(key);
-    std::fs::create_dir_all(&dir)?;
+    let dir = open_cache(key)?;
     let tag = langs.replace('+', "_");
     let _job = Job::start(title, pages.len());
     let sem = Arc::new(tokio::sync::Semaphore::new(workers()));
@@ -303,8 +338,7 @@ pub async fn pdf_pages(pdf: &Path, key: &str, title: &str, pages: &[usize], lang
 /// Recognise images (an EPUB's page images): (name, bytes) → text in the same order.
 pub async fn images(key: &str, title: &str, images: Vec<(String, Vec<u8>)>, langs: &str) -> Result<Vec<String>> {
     let tessdata = models(langs).await?;
-    let dir = cache_dir(key);
-    std::fs::create_dir_all(&dir)?;
+    let dir = open_cache(key)?;
     let tag = langs.replace('+', "_");
     let _job = Job::start(title, images.len());
     let sem = Arc::new(tokio::sync::Semaphore::new(workers()));
@@ -374,6 +408,23 @@ mod tests {
         assert_eq!(languages("Hello", Some("ta-IN")), "tam+eng");
         assert_eq!(languages("Hello", None), "eng");
         assert_eq!(languages("नमस्ते", Some("en")), "hin+eng");
+    }
+
+    #[test]
+    fn prune_drops_least_recently_used_documents() {
+        let root = std::env::temp_dir().join(format!("speak-all-ocr-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (i, name) in ["old", "mid", "new"].iter().enumerate() {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("p1.eng.txt"), vec![b'x'; 1000]).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + i as u64);
+            std::fs::File::open(&d).unwrap().set_modified(t).unwrap();
+        }
+        // The document being read is kept even though it is the oldest.
+        prune(&root, &root.join("old"), 1500);
+        assert!(root.join("old").exists() && !root.join("mid").exists() && root.join("new").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

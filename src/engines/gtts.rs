@@ -2,7 +2,7 @@
 //! open-source gTTS library (MIT), reimplemented in Rust. Unofficial; rate-limited (429).
 
 use super::{estimate_word_timings, EngineError, Speech};
-use crate::audio::decode::decode_mp3;
+use crate::audio::decode::decode_mp3_pieces;
 use crate::text::segment::split_long;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -68,16 +68,17 @@ impl GttsEngine {
         parse_response(&body).ok_or_else(|| EngineError::Unavailable(format!("gtts: no audio for language '{lang}'")))
     }
 
-    pub async fn synthesize(&self, text: &str, lang: &str) -> Result<Speech, EngineError> {
+    /// The speech, and the MP3 pieces it was decoded from (what the cache keeps: about a
+    /// twentieth of the decoded size).
+    pub async fn synthesize(&self, text: &str, lang: &str) -> Result<(Speech, Vec<Vec<u8>>), EngineError> {
         let lang = gtts_lang(lang);
-        let mut samples = Vec::new();
+        let mut pieces = Vec::new();
         for (a, b) in split_long(text, 100) {
-            let mp3 = self.request(&text[a..b], lang).await?;
-            let pcm = decode_mp3(&mp3).map_err(|e| EngineError::Transient(format!("gtts decode: {e}")))?;
-            crate::audio::append_crossfade(&mut samples, &pcm, 120);
+            pieces.push(self.request(&text[a..b], lang).await?);
         }
+        let samples = decode_mp3_pieces(pieces.iter().map(Vec::as_slice)).map_err(|e| EngineError::Transient(format!("gtts decode: {e}")))?;
         let words = estimate_word_timings(text, &samples);
-        Ok(Speech::Pcm { samples, words })
+        Ok((Speech::Pcm { samples, words }, pieces))
     }
 }
 

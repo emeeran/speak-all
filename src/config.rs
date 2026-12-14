@@ -171,6 +171,13 @@ pub struct CaptureCfg {
     pub accessibility: bool,
 }
 
+/// Audio cache limit. MP3 entries average about 90 kB, so 256 MB is about twelve hours of
+/// speech: plenty for re-reads and resumes.
+pub const DEFAULT_CACHE_MB: u64 = 256;
+/// The default before 0.4.7, when gTTS audio was cached uncompressed. A config that still
+/// has it was written with the defaults, not chosen, so it moves to the new default.
+const OLD_DEFAULT_CACHE_MB: u64 = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheCfg {
@@ -325,7 +332,7 @@ impl Default for CaptureCfg {
 
 impl Default for CacheCfg {
     fn default() -> Self {
-        Self { enabled: true, max_mb: 2048, cache_hotkey_reads: false }
+        Self { enabled: true, max_mb: DEFAULT_CACHE_MB, cache_hotkey_reads: false }
     }
 }
 
@@ -352,7 +359,11 @@ impl Config {
             return Ok(Config::default());
         }
         let s = std::fs::read_to_string(&p)?;
-        toml::from_str(&s).map_err(|e| anyhow::anyhow!("invalid config {}: {e}", p.display()))
+        let mut c: Config = toml::from_str(&s).map_err(|e| anyhow::anyhow!("invalid config {}: {e}", p.display()))?;
+        if c.cache.max_mb == OLD_DEFAULT_CACHE_MB {
+            c.cache.max_mb = DEFAULT_CACHE_MB;
+        }
+        Ok(c)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {

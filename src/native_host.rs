@@ -22,6 +22,9 @@ struct Msg {
     /// Address of the page, checked against `privacy.deny_domains`.
     #[serde(default)]
     url: String,
+    /// The page's visible HTML ("Speak whole page"): its article is read, from the title.
+    #[serde(default)]
+    html: String,
 }
 
 pub fn is_invocation(arg: &str) -> bool {
@@ -53,10 +56,14 @@ fn write_message(w: &mut impl Write, v: &serde_json::Value) -> anyhow::Result<()
 fn request_for(m: Msg) -> Result<Request, String> {
     Ok(match m.action.as_str() {
         "say" => {
-            if m.text.trim().is_empty() {
+            // Only the article, starting at its title; the page's own text when none is found.
+            let url = (!m.url.is_empty()).then_some(m.url.as_str());
+            let article = if m.html.is_empty() { None } else { crate::docs::article(&m.html, url).ok() };
+            let text = article.map(|(_, text)| text).unwrap_or(m.text);
+            if text.trim().is_empty() {
                 return Err("No text to read".into());
             }
-            Request::Say { text: m.text, profile: None, lang: None, local: m.incognito, url: Some(m.url).filter(|u| !u.is_empty()) }
+            Request::Say { text, profile: None, lang: None, local: m.incognito, url: Some(m.url).filter(|u| !u.is_empty()) }
         }
         "toggle" => Request::Toggle,
         "stop" => Request::Stop,
@@ -121,10 +128,19 @@ mod tests {
 
     #[test]
     fn requests() {
-        let m = |a: &str, t: &str, i: bool| Msg { action: a.into(), text: t.into(), incognito: i, url: "https://example.org/a".into() };
+        let m = |a: &str, t: &str, i: bool| Msg { action: a.into(), text: t.into(), incognito: i, url: "https://example.org/a".into(), html: String::new() };
         assert!(matches!(request_for(m("say", "Hello", true)), Ok(Request::Say { local: true, url: Some(_), .. })));
         assert!(request_for(m("say", "  ", false)).is_err());
         assert!(matches!(request_for(m("stop", "", false)), Ok(Request::Stop)));
         assert!(request_for(m("rm -rf", "", false)).is_err());
+
+        // A whole page: its article from the title, or the page's text when it has none.
+        let para = "<p>".to_string() + &"Words that make up a long enough paragraph of the article. ".repeat(6) + "</p>";
+        let page = |html: String| Msg { html, ..m("say", "Home World Sport everything on the page", false) };
+        let html = format!("<html><body><nav>Home World Sport</nav><h1>Big News Today</h1><article>{para}{para}</article></body></html>");
+        let Ok(Request::Say { text, .. }) = request_for(page(html)) else { panic!() };
+        assert!(text.starts_with("Big News Today\n\nWords"), "{text}");
+        let Ok(Request::Say { text, .. }) = request_for(page("<html><body><nav>Home</nav></body></html>".into())) else { panic!() };
+        assert_eq!(text, "Home World Sport everything on the page");
     }
 }

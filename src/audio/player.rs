@@ -6,7 +6,7 @@ use crate::engines::{EngineId, Speech, WordTiming, SAMPLE_RATE};
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -57,20 +57,62 @@ impl Progress {
 }
 
 pub struct Shared {
-    pub paused: AtomicBool,
-    pub stop: AtomicBool,
+    paused: AtomicBool,
+    stop: AtomicBool,
     pub progress: Mutex<Progress>,
     pub volume: Mutex<f32>,
+    /// Wakes the player when pause or stop changes, so it can sleep instead of polling.
+    signal: (Mutex<()>, Condvar),
 }
 
 impl Shared {
     pub fn new(volume: f32) -> Arc<Self> {
-        Arc::new(Self { paused: AtomicBool::new(false), stop: AtomicBool::new(false), progress: Mutex::new(Progress::default()), volume: Mutex::new(volume) })
+        Arc::new(Self {
+            paused: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            progress: Mutex::new(Progress::default()),
+            volume: Mutex::new(volume),
+            signal: (Mutex::new(()), Condvar::new()),
+        })
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        // Changed under the lock, so a player between its check and its wait still wakes.
+        let _g = self.signal.0.lock().unwrap();
+        self.paused.store(paused, Ordering::SeqCst);
+        self.signal.1.notify_all();
+    }
+
+    pub fn request_stop(&self) {
+        let _g = self.signal.0.lock().unwrap();
+        self.stop.store(true, Ordering::SeqCst);
+        self.signal.1.notify_all();
+    }
+
+    /// Sleep for up to `timeout` while `waiting` holds; pause and stop changes wake it early.
+    fn wait_while(&self, timeout: Duration, mut waiting: impl FnMut(&Self) -> bool) {
+        let g = self.signal.0.lock().unwrap();
+        let _ = self.signal.1.wait_timeout_while(g, timeout, |_| waiting(self));
     }
 }
 
+/// Audio written ahead of what has been heard: the most, and the level at which the player
+/// wakes to top it up again. Topping up in 80 ms steps wakes it about 12 times a second
+/// while playing, where one 20 ms block at a time took 50.
 const LEAD_SECS: f64 = 0.20;
+const REFILL_SECS: f64 = 0.12;
 const BLOCK: usize = 480; // 20 ms
+/// A pause longer than this closes the audio output, so PipeWire can suspend the device
+/// and the output program does not wait on in the background.
+const RELEASE_AFTER: Duration = Duration::from_secs(3);
 
 fn spawn_sink() -> anyhow::Result<Child> {
     let rate = SAMPLE_RATE.to_string();
@@ -117,6 +159,7 @@ pub fn spawn(mut rx: mpsc::Receiver<PlayItem>, shared: Arc<Shared>) -> std::thre
             let mut written: u64 = 0; // samples written to the sink
             let mut clock: f64 = 0.0; // samples heard (approximately)
             let mut last_tick = Instant::now();
+            let mut bytes: Vec<u8> = Vec::with_capacity(BLOCK * 4);
 
             let tick = |clock: &mut f64, last: &mut Instant, paused: bool, written: u64| {
                 let now = Instant::now();
@@ -130,70 +173,94 @@ pub fn spawn(mut rx: mpsc::Receiver<PlayItem>, shared: Arc<Shared>) -> std::thre
             };
 
             'items: while let Some(item) = rx.blocking_recv() {
-                if shared.stop.load(Ordering::SeqCst) {
+                if shared.stopped() {
                     break;
                 }
-                match item.speech {
-                    Speech::Pcm { samples, words } => {
-                        if sink.is_none() {
-                            match spawn_sink() {
-                                Ok(c) => {
-                                    sink = Some(c);
-                                    written = 0;
-                                    clock = 0.0;
-                                    last_tick = Instant::now();
-                                }
-                                Err(e) => {
-                                    shared.progress.lock().unwrap().error = Some(e.to_string());
-                                    break;
-                                }
+                let Speech::Pcm { samples, words } = item.speech;
+                let chunk_start = written as f64;
+                {
+                    let mut p = shared.progress.lock().unwrap();
+                    p.chunk = Some(item.chunk);
+                    p.doc_offset = item.doc_offset;
+                    p.words = words;
+                    p.played_ms = 0.0;
+                    p.engine = Some(item.engine);
+                    p.voice = item.voice.clone();
+                }
+                let mut i = 0;
+                while i < samples.len() {
+                    if shared.stopped() {
+                        break 'items;
+                    }
+                    if shared.paused() {
+                        tick(&mut clock, &mut last_tick, true, written);
+                        // Wait for resume; after a while, give the audio output back.
+                        let until = Instant::now() + RELEASE_AFTER;
+                        while sink.is_some() && shared.paused() && !shared.stopped() && Instant::now() < until {
+                            shared.wait_while(until - Instant::now(), |s| s.paused() && !s.stopped());
+                        }
+                        if shared.paused() && !shared.stopped() {
+                            if let Some(mut c) = sink.take() {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                // What it had not played yet is written again on resume.
+                                let back = ((written as f64 - clock).max(0.0) as usize).min(i);
+                                i -= back;
+                                written -= back as u64;
+                                clock = clock.min(written as f64);
+                            }
+                            while shared.paused() && !shared.stopped() {
+                                shared.wait_while(Duration::from_secs(3600), |s| s.paused() && !s.stopped());
                             }
                         }
-                        let chunk_start = written as f64;
-                        {
-                            let mut p = shared.progress.lock().unwrap();
-                            p.chunk = Some(item.chunk);
-                            p.doc_offset = item.doc_offset;
-                            p.words = words;
-                            p.played_ms = 0.0;
-                            p.engine = Some(item.engine);
-                            p.voice = item.voice.clone();
-                        }
-                        let mut i = 0;
-                        while i < samples.len() {
-                            if shared.stop.load(Ordering::SeqCst) {
+                        last_tick = Instant::now(); // a pause is not time heard
+                        continue;
+                    }
+                    if sink.is_none() {
+                        match spawn_sink() {
+                            Ok(c) => {
+                                sink = Some(c);
+                                last_tick = Instant::now();
+                            }
+                            Err(e) => {
+                                shared.progress.lock().unwrap().error = Some(e.to_string());
                                 break 'items;
                             }
-                            let paused = shared.paused.load(Ordering::SeqCst);
-                            tick(&mut clock, &mut last_tick, paused, written);
-                            shared.progress.lock().unwrap().played_ms = ((clock - chunk_start).max(0.0)) / sr * 1000.0;
-                            if paused || (written as f64 - clock) > LEAD_SECS * sr {
-                                std::thread::sleep(Duration::from_millis(10));
-                                continue;
-                            }
-                            let end = (i + BLOCK).min(samples.len());
-                            let vol = *shared.volume.lock().unwrap();
-                            let bytes: Vec<u8> = samples[i..end].iter().flat_map(|s| (s * vol).clamp(-1.0, 1.0).to_le_bytes()).collect();
-                            let stdin = sink.as_mut().unwrap().stdin.as_mut().unwrap();
-                            if stdin.write_all(&bytes).is_err() {
-                                shared.progress.lock().unwrap().error = Some("audio output closed".into());
-                                break 'items;
-                            }
-                            written += (end - i) as u64;
-                            i = end;
                         }
                     }
+                    tick(&mut clock, &mut last_tick, false, written);
+                    shared.progress.lock().unwrap().played_ms = ((clock - chunk_start).max(0.0)) / sr * 1000.0;
+                    let ahead = written as f64 - clock;
+                    if ahead > LEAD_SECS * sr {
+                        // Sleep until the lead falls to the refill level.
+                        let secs = (ahead - REFILL_SECS * sr) / sr;
+                        shared.wait_while(Duration::from_secs_f64(secs.clamp(0.005, 0.1)), |s| !s.paused() && !s.stopped());
+                        continue;
+                    }
+                    let end = (i + BLOCK).min(samples.len());
+                    let vol = *shared.volume.lock().unwrap();
+                    bytes.clear();
+                    bytes.extend(samples[i..end].iter().flat_map(|s| (s * vol).clamp(-1.0, 1.0).to_le_bytes()));
+                    let stdin = sink.as_mut().unwrap().stdin.as_mut().unwrap();
+                    if stdin.write_all(&bytes).is_err() {
+                        shared.progress.lock().unwrap().error = Some("audio output closed".into());
+                        break 'items;
+                    }
+                    written += (end - i) as u64;
+                    i = end;
                 }
             }
             // Let queued audio finish unless stopped.
-            while !shared.stop.load(Ordering::SeqCst) && sink.is_some() && clock < written as f64 {
-                let paused = shared.paused.load(Ordering::SeqCst);
+            while !shared.stopped() && sink.is_some() && clock < written as f64 {
+                let paused = shared.paused();
                 tick(&mut clock, &mut last_tick, paused, written);
-                std::thread::sleep(Duration::from_millis(20));
+                let left = Duration::from_secs_f64(((written as f64 - clock) / sr).clamp(0.005, 0.1));
+                shared.wait_while(if paused { Duration::from_secs(1) } else { left }, |s| s.paused() == paused && !s.stopped());
             }
             if let Some(mut c) = sink {
-                if shared.stop.load(Ordering::SeqCst) {
+                if shared.stopped() {
                     let _ = c.kill();
+                    let _ = c.wait(); // or it stays behind as a dead entry in the process table
                 } else {
                     drop(c.stdin.take());
                     let _ = c.wait();

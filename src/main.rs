@@ -287,11 +287,31 @@ fn path_label(info: &serde_json::Value) -> String {
     }
 }
 
+/// glibc settings for a program that stays resident. With the defaults, glibc raises its
+/// "use a private mapping" threshold once a large buffer is freed, so the audio buffers of a
+/// reading session (up to 20 MB each) then come from the heap and stay there: the daemon
+/// kept 43 MB after reading a book, against 13 MB with the threshold fixed.
+fn tune_allocator() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    // glibc's parameter numbers (malloc/malloc.h).
+    const M_ARENA_MAX: i32 = -8;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    // SAFETY: glibc's documented allocator tuning; it only changes how this process's heap
+    // grows and shrinks.
+    unsafe {
+        mallopt(M_ARENA_MAX, 2);
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
 // Two workers are plenty for one reading session plus socket requests; the default (one per
 // CPU core) only adds threads and per-thread allocator arenas. Heavy work (OCR, decoding)
 // runs in subprocesses or the blocking pool, which this doesn't limit.
 #[tokio::main(worker_threads = 2)]
 async fn main() {
+    tune_allocator();
     // Chrome starts the native messaging host as `speak-all chrome-extension://ID/`.
     if let Some(origin) = std::env::args().nth(1).filter(|a| native_host::is_invocation(a)) {
         std::process::exit(native_host::run(&origin).await);

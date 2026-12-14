@@ -1,6 +1,6 @@
 [package]
 name = "speak-all-gui"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 description = "Speak All desktop window: read text, documents and web pages aloud"
 license = "GPL-3.0-or-later"

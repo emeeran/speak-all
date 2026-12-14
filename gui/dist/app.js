@@ -376,10 +376,14 @@ $("readertext").addEventListener("click", (e) => {
   send({ cmd: "seek_to", sentence: Number(el.dataset.i) });
 });
 
+// Fast while something is happening (playing, preparing, OCR) for the word highlight;
+// slower when idle or paused, where only a read started elsewhere (a hotkey) can change it.
 async function poll() {
   const s = await send({ cmd: "status" });
   if (s.ok) render(s);
-  setTimeout(poll, document.hidden ? 2000 : 400);
+  const st = s.ok ? s.data?.state || "idle" : "idle";
+  const busy = st !== "idle" && st !== "paused";
+  setTimeout(poll, document.hidden ? 2000 : busy ? 400 : 1500);
 }
 async function refreshStatus() {
   const s = await send({ cmd: "status" });

@@ -212,10 +212,11 @@ impl Router {
                         }
                     }
                     match self.gtts.synthesize(req.text, req.lang).await {
-                        Ok(sp) => {
+                        Ok((sp, mp3s)) => {
                             self.record(EngineId::Gtts, Ok(()), cfg.gtts.breaker_minutes);
                             if req.cacheable && cfg.cache.enabled {
-                                self.cache.put(&key, &sp);
+                                let Speech::Pcm { words, .. } = &sp;
+                                self.cache.put_mp3_pieces(&key, &mp3s, words);
                             }
                             return Ok(Synthesized { speech: sp, engine: EngineId::Gtts, voice: format!("gtts-{}", req.lang), stretch: req.rate });
                         }

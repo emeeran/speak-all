@@ -7,8 +7,27 @@
 use super::helper::HelperProcess;
 use super::{estimate_word_timings, EngineError, Speech};
 use crate::config::{data_dir, LocalCfg};
+use crate::text::segment::{self, split_long};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Longest piece of text asked of an offline voice at a time, in bytes. A helper's working
+/// memory grows with the request: Kokoro's peaked at 340 MB for 86 characters and at 750 MB
+/// for 787.
+const MAX_PIECE: usize = 150;
+
+/// Pause between two pieces of one paragraph for Kokoro, which trims the pause after every
+/// sentence it is given; left to itself it leaves 0.3 to 0.6 s, depending on the voice.
+const PIECE_PAUSE_MS: u32 = 300;
+
+/// The pieces to synthesize one at a time: whole sentences, and parts of at most `MAX_PIECE`
+/// bytes for longer ones, cut at clause or word boundaries.
+fn pieces(text: &str) -> Vec<(usize, usize)> {
+    segment::sentences(text)
+        .into_iter()
+        .flat_map(|s| split_long(&text[s.start..s.end], MAX_PIECE).into_iter().map(move |(a, b)| (s.start + a, s.start + b)))
+        .collect()
+}
 
 /// Languages Kokoro v1.0 supports, mapped to kokoro-onnx language codes.
 pub fn kokoro_lang(lang: &str) -> Option<&'static str> {
@@ -77,8 +96,14 @@ impl KokoroEngine {
             return Err(EngineError::Unavailable("kokoro not installed".into()));
         }
         let spoken = if lang == "en" { crate::text::normalize::normalize_en(text) } else { text.to_string() };
-        let req = serde_json::json!({"text": spoken, "voice": voice, "lang": klang, "speed": speed});
-        let samples = self.helper.request(&req, Duration::from_secs(60)).await?;
+        let mut samples = Vec::new();
+        for (a, b) in pieces(&spoken) {
+            let req = serde_json::json!({"text": &spoken[a..b], "voice": voice, "lang": klang, "speed": speed});
+            if !samples.is_empty() {
+                samples.extend(crate::audio::silence(PIECE_PAUSE_MS));
+            }
+            samples.extend_from_slice(&self.helper.request(&req, Duration::from_secs(60)).await?);
+        }
         // Numbers were expanded for synthesis; timings are estimated over the original text.
         let words = estimate_word_timings(text, &samples);
         Ok(Speech::Pcm { samples, words })
@@ -155,8 +180,12 @@ impl PiperEngine {
             return Err(EngineError::Unavailable(format!("piper voice {voice} not installed")));
         }
         let spoken = if lang == "en" { crate::text::normalize::normalize_en(text) } else { text.to_string() };
-        let req = serde_json::json!({"text": spoken, "voice": voice, "speed": speed});
-        let samples = self.helper.request(&req, Duration::from_secs(60)).await?;
+        let mut samples = Vec::new();
+        for (a, b) in pieces(&spoken) {
+            let req = serde_json::json!({"text": &spoken[a..b], "voice": voice, "speed": speed});
+            // No pause to add: Piper keeps a short one after each sentence itself.
+            samples.extend_from_slice(&self.helper.request(&req, Duration::from_secs(60)).await?);
+        }
         let words = estimate_word_timings(text, &samples);
         Ok(Speech::Pcm { samples, words })
     }
@@ -174,4 +203,22 @@ pub fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_are_whole_sentences_or_short_parts_in_order() {
+        let text = "One two three. Four five six.\n\nSeven eight. Nine ten.";
+        let sentences: Vec<_> = segment::sentences(text).into_iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(pieces(text), sentences);
+        let long = "word ".repeat(80).trim_end().to_string();
+        let p = pieces(&long);
+        assert!(p.len() > 1 && p.iter().all(|&(a, b)| b - a <= MAX_PIECE && long.is_char_boundary(a) && long.is_char_boundary(b)));
+        assert_eq!(p.first().unwrap().0, 0);
+        assert!(p.windows(2).all(|w| w[0].1 <= w[1].0), "pieces must not overlap or go back");
+        assert!(pieces("  \n\n ").is_empty());
+    }
 }

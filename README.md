@@ -28,8 +28,8 @@ is reported instead.
 ### Desktop app (.deb)
 
 ```sh
-scripts/build-deb.sh                                   # → dist/speak-all_0.4.6_amd64.deb
-sudo apt install ./dist/speak-all_0.4.6_amd64.deb
+scripts/build-deb.sh                                   # → dist/speak-all_0.4.7_amd64.deb
+sudo apt install ./dist/speak-all_0.4.7_amd64.deb
 ```
 
 The package installs the **Speak All** window (`speak-all-gui`, in the app menu and in

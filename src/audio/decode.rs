@@ -20,6 +20,7 @@ pub fn decode_mp3(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let mut out = Vec::new();
     let mut rate = track.codec_params.sample_rate.unwrap_or(SAMPLE_RATE);
+    let mut buf: Option<SampleBuffer<f32>> = None;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -38,13 +39,29 @@ pub fn decode_mp3(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
         let spec = *decoded.spec();
         rate = spec.rate;
         let ch = spec.channels.count().max(1);
-        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        // One buffer for the whole stream, made again only if a packet is larger.
+        if buf.as_ref().is_none_or(|b: &SampleBuffer<f32>| b.capacity() < decoded.capacity() * ch) {
+            buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+        let buf = buf.as_mut().unwrap();
         buf.copy_interleaved_ref(decoded);
         for frame in buf.samples().chunks(ch) {
             out.push(frame.iter().sum::<f32>() / ch as f32);
         }
     }
     Ok(if rate == SAMPLE_RATE { out } else { resample(&out, rate, SAMPLE_RATE) })
+}
+
+/// Crossfade between the MP3 pieces of one chunk (gTTS takes at most 100 characters a request).
+pub const PIECE_CROSSFADE_MS: u32 = 120;
+
+/// Decode MP3 pieces and join them into one stretch of audio.
+pub fn decode_mp3_pieces<'a>(pieces: impl IntoIterator<Item = &'a [u8]>) -> anyhow::Result<Vec<f32>> {
+    let mut out = Vec::new();
+    for p in pieces {
+        crate::audio::append_crossfade(&mut out, &decode_mp3(p)?, PIECE_CROSSFADE_MS);
+    }
+    Ok(out)
 }
 
 /// Linear resampling (adequate for speech).

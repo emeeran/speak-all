@@ -80,9 +80,39 @@
     return ((main && main.innerText.trim().length > 200 ? main : document.body)?.innerText || "").slice(0, MAX);
   }
 
+  // The page as it is shown, for Speak All to find the article and its title in: hidden
+  // elements (closed menus, cookie notices, pop-ups), scripts, styles and embeds left out.
+  const DROP = "script:not([type='application/ld+json']), style, noscript, template, svg, canvas, iframe, video, audio, link";
+  const MAX_HTML = 2_500_000; // characters; the native host takes messages of up to 8 MB
+  // Hidden on purpose (display: none, visibility: hidden). Not transparency: pages fade
+  // their paragraphs in as they scroll into view.
+  function shown(el) {
+    const st = getComputedStyle(el);
+    if (st.display === "contents") return true;
+    if (el.checkVisibility) return el.checkVisibility({ visibilityProperty: true });
+    return st.display !== "none" && st.visibility !== "hidden";
+  }
+
+  function pageHtml() {
+    const body = document.body;
+    if (!body) return "";
+    const clone = body.cloneNode(true);
+    // cloneNode keeps the order, so the n-th element of each is the same one.
+    const live = body.querySelectorAll("*"), copy = clone.querySelectorAll("*");
+    for (let i = 0; i < live.length; i++) {
+      if (!clone.contains(copy[i])) continue; // inside one already left out
+      if (!shown(live[i])) copy[i].remove();
+    }
+    clone.querySelectorAll(DROP).forEach((el) => el.remove());
+    const head = document.head?.cloneNode(true);
+    head?.querySelectorAll(DROP).forEach((el) => el.remove());
+    const html = `<html><head>${head?.innerHTML || ""}</head>${clone.outerHTML}</html>`;
+    return html.length <= MAX_HTML ? html : "";
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.kind === "selection") reply(getSelection()?.toString() || "");
     else if (msg.kind === "here") reply(fromHere());
-    else if (msg.kind === "page") reply(page());
+    else if (msg.kind === "page") reply({ text: page(), html: pageHtml() });
   });
 })();

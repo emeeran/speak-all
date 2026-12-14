@@ -52,12 +52,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (id === "toggle" || id === "stop" || id === "menu") {
     resp = await host({ action: id });
   } else {
-    let text = await fromPage(tab, info.frameId, id);
+    const got = await fromPage(tab, info.frameId, id);
+    // "Speak whole page" answers with the page's text and its HTML: Speak All reads the
+    // article in it from its title, and the text when it finds no article.
+    let text = typeof got === "object" && got ? got.text : got;
+    const html = typeof got === "object" && got ? got.html || "" : "";
     if (!text && id === "selection") text = info.selectionText;
     if (!text || !text.trim()) {
       resp = { ok: false, message: "No text found here" };
     } else {
-      resp = await host({ action: "say", text, incognito: !!tab?.incognito, url: tab?.url || "" });
+      resp = await host({ action: "say", text, html, incognito: !!tab?.incognito, url: tab?.url || "" });
     }
   }
   badge(tab, resp.ok);

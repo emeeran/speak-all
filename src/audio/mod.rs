@@ -22,15 +22,17 @@ pub fn append_crossfade(out: &mut Vec<f32>, next: &[f32], ms: u32) {
     out.extend_from_slice(&next[n..]);
 }
 
-/// Trim leading/trailing near-silence, keeping a small margin.
-pub fn trim_silence(samples: &[f32], keep_ms: u32) -> &[f32] {
+/// Trim leading/trailing near-silence, keeping a small margin. In place: a piece of audio
+/// is up to 20 MB, and a copy would have to exist beside it.
+pub fn trim_silence(samples: &mut Vec<f32>, keep_ms: u32) {
     let keep = (SAMPLE_RATE * keep_ms / 1000) as usize;
     let first = samples.iter().position(|s| s.abs() > 0.004).unwrap_or(0).saturating_sub(keep);
     let last = samples.iter().rposition(|s| s.abs() > 0.004).map(|p| (p + keep).min(samples.len())).unwrap_or(samples.len());
     if first >= last {
-        return samples;
+        return;
     }
-    &samples[first..last]
+    samples.copy_within(first..last, 0);
+    samples.truncate(last - first);
 }
 
 /// Silence of the given length.
@@ -40,11 +42,17 @@ pub fn silence(ms: u32) -> Vec<f32> {
 
 /// Scale to a target RMS loudness so engines match when switching (PRD A-6, approximate −16 LUFS).
 pub fn normalize_loudness(samples: &mut [f32], target_rms: f32) {
-    let voiced: Vec<f32> = samples.iter().copied().filter(|s| s.abs() > 0.01).collect();
-    if voiced.len() < 100 {
+    let (mut voiced, mut energy) = (0usize, 0f32);
+    for s in samples.iter() {
+        if s.abs() > 0.01 {
+            voiced += 1;
+            energy += s * s;
+        }
+    }
+    if voiced < 100 {
         return;
     }
-    let rms = (voiced.iter().map(|s| s * s).sum::<f32>() / voiced.len() as f32).sqrt();
+    let rms = (energy / voiced as f32).sqrt();
     if rms <= 0.0 {
         return;
     }

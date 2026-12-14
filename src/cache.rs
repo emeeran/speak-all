@@ -3,11 +3,13 @@
 //!
 //! Entry layout: one JSON header line, then the audio.
 //!   {"codec":"mp3","words":[[start_ms,dur_ms,text_start,text_len],…]}  + the MP3 as received
-//!   {"codec":"f32","words":[…]}                                        + raw little-endian f32
+//!   {"codec":"mp3","words":[…],"pieces":[len,…]}  + MP3 pieces back to back (gTTS), joined
+//!                                                   with a crossfade when read
+//!   {"codec":"f32","words":[…]}                   + raw little-endian f32 (before 0.4.7)
 //! Entries written before 0.4 have a bare JSON array of words as the header and f32 audio.
 //! MP3 entries are about twenty times smaller than the decoded audio.
 
-use crate::audio::decode::decode_mp3;
+use crate::audio::decode::{decode_mp3, decode_mp3_pieces};
 use crate::config::cache_dir;
 use crate::engines::{Speech, WordTiming};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,9 @@ type Words = Vec<(f64, f64, usize, usize)>;
 struct Header {
     codec: String,
     words: Words,
+    /// Byte length of each MP3 piece, for an entry of several; empty for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pieces: Vec<usize>,
 }
 
 pub struct AudioCache {
@@ -76,7 +81,19 @@ impl AudioCache {
         let nl = data.iter().position(|b| *b == b'\n')?;
         let (head, body) = (&data[..nl], &data[nl + 1..]);
         let (samples, words) = match serde_json::from_slice::<Header>(head) {
-            Ok(h) if h.codec == "mp3" => (decode_mp3(body).ok()?, h.words),
+            Ok(h) if h.codec == "mp3" && h.pieces.is_empty() => (decode_mp3(body).ok()?, h.words),
+            Ok(h) if h.codec == "mp3" => {
+                if h.pieces.iter().sum::<usize>() != body.len() {
+                    return None;
+                }
+                let mut rest = body;
+                let pieces = h.pieces.iter().map(|&n| {
+                    let (piece, tail) = rest.split_at(n);
+                    rest = tail;
+                    piece
+                });
+                (decode_mp3_pieces(pieces).ok()?, h.words)
+            }
             Ok(h) => (f32s(body), h.words),
             // Entry from before 0.4: bare word list, f32 audio.
             Err(_) => (f32s(body), serde_json::from_slice::<Words>(head).ok()?),
@@ -86,25 +103,34 @@ impl AudioCache {
         Some(Speech::Pcm { samples, words: unpack(words) })
     }
 
-    /// Store decoded audio (engines that return several pieces joined together).
-    pub fn put(&self, key: &str, speech: &Speech) {
+    /// Store decoded audio. Only tests write these now; entries from before 0.4.7 still read.
+    #[cfg(test)]
+    fn put(&self, key: &str, speech: &Speech) {
         let Speech::Pcm { samples, words } = speech;
         let body: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        self.write(key, "f32", words, &body);
+        self.write(key, "f32", words, Vec::new(), &body);
     }
 
     /// Store the MP3 exactly as the engine sent it.
     pub fn put_mp3(&self, key: &str, mp3: &[u8], words: &[WordTiming]) {
-        self.write(key, "mp3", words, mp3);
+        self.write(key, "mp3", words, Vec::new(), mp3);
     }
 
-    fn write(&self, key: &str, codec: &str, words: &[WordTiming], body: &[u8]) {
+    /// Store MP3 pieces as the engine sent them; they are joined again when read.
+    pub fn put_mp3_pieces(&self, key: &str, pieces: &[Vec<u8>], words: &[WordTiming]) {
+        if let [one] = pieces {
+            return self.put_mp3(key, one, words);
+        }
+        self.write(key, "mp3", words, pieces.iter().map(Vec::len).collect(), &pieces.concat());
+    }
+
+    fn write(&self, key: &str, codec: &str, words: &[WordTiming], pieces: Vec<usize>, body: &[u8]) {
         let p = self.path(key);
         let Some(parent) = p.parent() else { return };
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
-        let mut data = serde_json::to_vec(&Header { codec: codec.into(), words: pack(words) }).unwrap_or_default();
+        let mut data = serde_json::to_vec(&Header { codec: codec.into(), words: pack(words), pieces }).unwrap_or_default();
         data.push(b'\n');
         data.extend_from_slice(body);
         // Write beside the entry and rename, so a reader never sees half an entry.
@@ -176,6 +202,7 @@ impl AudioCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engines::SAMPLE_RATE;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("speak-all-cache-test-{name}-{}", std::process::id()));
@@ -212,6 +239,30 @@ mod tests {
         let bad = AudioCache::key(&["bad"]);
         c.put_mp3(&bad, b"not an mp3", &[]);
         assert!(c.get(&bad).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mp3_pieces_round_trip_joined() {
+        let dir = temp("pieces");
+        let c = AudioCache::at(dir.clone(), 1 << 20);
+        let tone = include_bytes!("../tests/fixtures/tone.mp3").to_vec();
+        let one = decode_mp3(&tone).unwrap();
+        let words = [WordTiming { start_ms: 0.0, dur_ms: 5.0, text_start: 0, text_len: 2 }];
+        let k = AudioCache::key(&["gtts", "pieces"]);
+        c.put_mp3_pieces(&k, &[tone.clone(), tone.clone()], &words);
+        // Kept as MP3: under an eighth of the size of the decoded pieces.
+        assert!(std::fs::metadata(c.path(&k)).unwrap().len() < (2 * one.len() * 4 / 8) as u64);
+        let Speech::Pcm { samples, words } = c.get(&k).unwrap();
+        let crossfade = (SAMPLE_RATE * crate::audio::decode::PIECE_CROSSFADE_MS / 1000) as usize;
+        assert_eq!(samples.len(), 2 * one.len() - crossfade);
+        assert_eq!(words[0].text_len, 2);
+
+        // A damaged length list is a miss.
+        let p = c.path(&k);
+        let data = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &data[..data.len() - 10]).unwrap();
+        assert!(c.get(&k).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
